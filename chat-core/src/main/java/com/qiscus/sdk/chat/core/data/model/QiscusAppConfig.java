@@ -17,6 +17,12 @@ public class QiscusAppConfig  {
     private Boolean enableSyncEvent;
     private Boolean autoRefreshToken;
     private Boolean enableRefreshToken;
+    // Phoenix realtime gateway: "mqtt" (default) | "both" | "phoenix", and its wss:// url
+    private String realtimeTransport = "mqtt";
+    private String realtimeUrl = "";
+    // false when the server sent no realtime_transport or one we do not know, e.g. "unknown"
+    // from an sdk-api pod whose route table is not loaded yet
+    private boolean realtimeTransportKnown;
 
     public QiscusAppConfig() {
         super();
@@ -47,6 +53,8 @@ public class QiscusAppConfig  {
         if (!enableSyncEvent.equals(that.enableSyncEvent)) return false;
         if (!autoRefreshToken.equals(that.autoRefreshToken)) return false;
         if (!enableRefreshToken.equals(that.enableRefreshToken)) return false;
+        if (!java.util.Objects.equals(realtimeTransport, that.realtimeTransport)) return false;
+        if (!java.util.Objects.equals(realtimeUrl, that.realtimeUrl)) return false;
         return syncOnConnect.equals(that.syncOnConnect);
     }
 
@@ -65,7 +73,42 @@ public class QiscusAppConfig  {
         result = 31 * result + networkConnectionInterval.hashCode();
         result = 31 * result + autoRefreshToken.hashCode();
         result = 31 * result + enableRefreshToken.hashCode();
+        result = 31 * result + java.util.Objects.hashCode(realtimeTransport);
+        result = 31 * result + java.util.Objects.hashCode(realtimeUrl);
         return result;
+    }
+
+    /**
+     * @return "mqtt", "both" or "phoenix"; never null, "mqtt" when the server sent nothing usable
+     */
+    public String getRealtimeTransport() {
+        return realtimeTransport;
+    }
+
+    public void setRealtimeTransport(String realtimeTransport) {
+        this.realtimeTransport = realtimeTransport;
+    }
+
+    /**
+     * @return the Phoenix gateway wss:// url, or an empty string when absent or not wss://
+     */
+    public String getRealtimeUrl() {
+        return realtimeUrl;
+    }
+
+    public void setRealtimeUrl(String realtimeUrl) {
+        this.realtimeUrl = realtimeUrl;
+    }
+
+    /**
+     * @return true when realtime_transport was exactly one of mqtt, both or phoenix
+     */
+    public boolean isRealtimeTransportKnown() {
+        return realtimeTransportKnown;
+    }
+
+    public void setRealtimeTransportKnown(boolean realtimeTransportKnown) {
+        this.realtimeTransportKnown = realtimeTransportKnown;
     }
 
 

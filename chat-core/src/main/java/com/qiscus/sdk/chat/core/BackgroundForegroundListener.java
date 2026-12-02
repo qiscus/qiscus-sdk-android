@@ -23,6 +23,12 @@ enum BackgroundForegroundListener implements DefaultLifecycleObserver {
         if (!QiscusServiceUtil.isMyServiceRunning() && !QiscusCore.isSyncServiceDisabledManually()) {
             QiscusCore.startSyncService();
         }
+        // Phoenix apps: catch a transport change missed while in the background (throttled,
+        // nothing happens for apps configured on "mqtt")
+        if (QiscusCore.hasSetupUser()
+                && QiscusCore.getRealtimeTransportMode() != com.qiscus.sdk.chat.core.data.remote.phoenix.RealtimeTransportMode.MQTT) {
+            com.qiscus.sdk.chat.core.data.remote.QiscusPusherApi.getInstance().onAppForeground();
+        }
     }
 
     @Override
