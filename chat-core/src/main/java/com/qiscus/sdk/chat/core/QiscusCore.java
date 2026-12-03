@@ -39,11 +39,13 @@ import com.qiscus.sdk.chat.core.data.local.QiscusCacheManager;
 import com.qiscus.sdk.chat.core.data.local.QiscusDataStore;
 import com.qiscus.sdk.chat.core.data.local.QiscusEventCache;
 import com.qiscus.sdk.chat.core.data.model.QiscusAccount;
+import com.qiscus.sdk.chat.core.data.model.QiscusAppConfig;
 import com.qiscus.sdk.chat.core.data.model.QiscusCoreChatConfig;
 import com.qiscus.sdk.chat.core.data.model.QiscusRefreshToken;
 import com.qiscus.sdk.chat.core.data.remote.QiscusApi;
 import com.qiscus.sdk.chat.core.data.remote.QiscusPusherApi;
 import com.qiscus.sdk.chat.core.data.remote.QiscusResendCommentHelper;
+import com.qiscus.sdk.chat.core.data.remote.phoenix.RealtimeTransportMode;
 import com.qiscus.sdk.chat.core.event.QiscusInitWithCustomServerEvent;
 import com.qiscus.sdk.chat.core.event.QiscusRefreshTokenEvent;
 import com.qiscus.sdk.chat.core.event.QiscusSyncEvent;
@@ -290,26 +292,7 @@ public class QiscusCore {
 
                     QiscusApi.getInstance().reInitiateInstance();
 
-                    if (!appConfig.getBrokerLBURL().isEmpty() &&
-                            QiscusServiceUtil.isValidUrl(appConfig.getBrokerLBURL())) {
-                        appComponent.setBaseURLLB(appConfig.getBrokerLBURL());
-                        appComponent.getLocalDataManager()
-                                .setURLLB(appConfig.getBrokerLBURL());
-                    }
-
-                    if (!appConfig.getBrokerURL().isEmpty()) {
-
-                        String oldMqttBrokerUrl = appComponent.getMqttBrokerUrl();
-                        String newMqttBrokerUrl = String.format("ssl://%s:1885",
-                                appConfig.getBrokerURL());
-
-                        if (!oldMqttBrokerUrl.equals(newMqttBrokerUrl)) {
-                            appComponent.setMqttBrokerUrl(newMqttBrokerUrl);
-                            QiscusCore.setCacheMqttBrokerUrl(newMqttBrokerUrl, false);
-                        } else {
-                            QiscusCore.setCacheMqttBrokerUrl(appComponent.getMqttBrokerUrl(), false);
-                        }
-                    }
+                    applyBrokerConfig(appConfig);
 
                     if (appConfig.getSyncInterval() != 0) {
                         appComponent.setHeartBeat(appConfig.getSyncInterval());
@@ -323,7 +306,8 @@ public class QiscusCore {
                         appComponent.setNetworkConnectionInterval(appConfig.getNetworkConnectionInterval());
                     }
 
-                    appComponent.setEnableRealtime(appConfig.getEnableRealtime());
+                    // sets enable_realtime too (see applyRealtimeTransportConfig)
+                    applyRealtimeTransportConfig(appConfig);
                     appComponent.setEnableSync(appConfig.getEnableSync());
                     appComponent.setEnableSyncEvent(appConfig.getEnableSyncEvent());
 
@@ -362,6 +346,124 @@ public class QiscusCore {
                     ProcessLifecycleOwner.get().getLifecycle().addObserver(BackgroundForegroundListener.INSTANCE);
                 });
 
+    }
+
+    private static void applyBrokerConfig(QiscusAppConfig appConfig) {
+        if (!appConfig.getBrokerLBURL().isEmpty() &&
+                QiscusServiceUtil.isValidUrl(appConfig.getBrokerLBURL())) {
+            appComponent.setBaseURLLB(appConfig.getBrokerLBURL());
+            appComponent.getLocalDataManager()
+                    .setURLLB(appConfig.getBrokerLBURL());
+        }
+
+        if (!appConfig.getBrokerURL().isEmpty()) {
+
+            String oldMqttBrokerUrl = appComponent.getMqttBrokerUrl();
+            String newMqttBrokerUrl = String.format("ssl://%s:1885",
+                    appConfig.getBrokerURL());
+
+            if (!oldMqttBrokerUrl.equals(newMqttBrokerUrl)) {
+                appComponent.setMqttBrokerUrl(newMqttBrokerUrl);
+                QiscusCore.setCacheMqttBrokerUrl(newMqttBrokerUrl, false);
+            } else {
+                QiscusCore.setCacheMqttBrokerUrl(appComponent.getMqttBrokerUrl(), false);
+            }
+        }
+    }
+
+    /**
+     * Stores enable_realtime and the realtime transport fields. For an app on "phoenix" sdk-api
+     * sends enable_realtime=false (so SDKs without Phoenix poll /sync instead of reaching a
+     * broker); this SDK speaks Phoenix, so realtime stays on when the gateway is usable.
+     */
+    private static void applyRealtimeTransportConfig(QiscusAppConfig appConfig) {
+        RealtimeTransportMode configured = RealtimeTransportMode.fromConfig(appConfig.getRealtimeTransport());
+        appComponent.setEnableRealtime(RealtimeTransportMode.realtimeEnabled(
+                appConfig.getEnableRealtime(), configured, appConfig.getRealtimeUrl()));
+        appComponent.setRealtimeTransport(appConfig.getRealtimeTransport());
+        appComponent.setRealtimeUrl(appConfig.getRealtimeUrl());
+        QiscusPusherApi.getInstance().onRealtimeConfigChanged();
+    }
+
+    private static final int RELOAD_CONFIG_MAX_ATTEMPTS = 3;
+    private static final long RELOAD_CONFIG_RETRY_MS = 15000L;
+
+    /**
+     * Reloads /config after the realtime gateway announced {@code transport_changed}, and applies
+     * only what a transport switch needs: the broker (an app coming back from "phoenix" gets its
+     * real broker again), enable_realtime and the realtime transport fields. Unlike the initial
+     * config load it never tears down a healthy connection when the request fails; it retries a
+     * few times instead.
+     *
+     * <p>
+     * One reload at a time: a request that arrives while one is running runs right after it.
+     * The answer is applied on the main thread (where the MQTT callbacks run), only while a user
+     * is still logged in, and only when realtime_transport is a known value: an sdk-api pod whose
+     * route table is not loaded answers "unknown" with realtime off, which must not switch a
+     * working Phoenix client off (it counts as a failed attempt instead).
+     *
+     * @param onApplied called on the main thread once the new transport fields are stored
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static void reloadRealtimeConfig(Runnable onApplied) {
+        if (!realtimeReloadInFlight.compareAndSet(false, true)) {
+            pendingRealtimeReload = onApplied;
+            return;
+        }
+        reloadRealtimeConfig(onApplied, 1);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean realtimeReloadInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static volatile Runnable pendingRealtimeReload;
+
+    private static void reloadRealtimeConfig(Runnable onApplied, int attempt) {
+        if (!hasSetupUser()) {
+            finishRealtimeReload(false);
+            return;
+        }
+        QiscusApi.getInstance()
+                .getAppConfig()
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe(appConfig -> {
+                    if (!hasSetupUser()) {
+                        finishRealtimeReload(false); // logged out meanwhile
+                        return;
+                    }
+                    if (!appConfig.isRealtimeTransportKnown()) {
+                        QiscusLogger.print("QiscusCore", "Realtime config reload: transport not known yet");
+                        retryRealtimeReload(onApplied, attempt);
+                        return;
+                    }
+                    applyBrokerConfig(appConfig);
+                    applyRealtimeTransportConfig(appConfig);
+                    if (onApplied != null) {
+                        onApplied.run();
+                    }
+                    finishRealtimeReload(true);
+                }, throwable -> {
+                    QiscusErrorLogger.print(throwable);
+                    retryRealtimeReload(onApplied, attempt);
+                });
+    }
+
+    private static void retryRealtimeReload(Runnable onApplied, int attempt) {
+        if (attempt < RELOAD_CONFIG_MAX_ATTEMPTS && hasSetupUser()) {
+            QiscusAndroidUtil.runOnBackgroundThread(
+                    () -> reloadRealtimeConfig(onApplied, attempt + 1), RELOAD_CONFIG_RETRY_MS);
+        } else {
+            finishRealtimeReload(true);
+        }
+    }
+
+    private static void finishRealtimeReload(boolean runPending) {
+        Runnable pending = pendingRealtimeReload;
+        pendingRealtimeReload = null;
+        realtimeReloadInFlight.set(false);
+        if (runPending && pending != null && hasSetupUser()) {
+            reloadRealtimeConfig(pending);
+        }
     }
 
     /**
@@ -528,6 +630,22 @@ public class QiscusCore {
      */
     public static boolean getEnableRealtime() {
         return appComponent.getEnableRealtime();
+    }
+
+    /**
+     * Realtime transport the server selected for this app (/config realtime_transport).
+     *
+     * @return the configured mode; MQTT unless the server said "both" or "phoenix"
+     */
+    public static RealtimeTransportMode getRealtimeTransportMode() {
+        return RealtimeTransportMode.fromConfig(appComponent.getRealtimeTransport());
+    }
+
+    /**
+     * @return the Phoenix gateway wss:// url from /config, empty when the server sent none
+     */
+    public static String getRealtimeUrl() {
+        return appComponent.getRealtimeUrl();
     }
 
     public static void setEnableDisableRealtime(Boolean enableDisableRealtime){

@@ -35,6 +35,8 @@ public class QiscusAppComponent {
     private volatile Boolean enableSyncEvent = false;
     private volatile Boolean autoRefreshToken = true;
     private volatile Boolean enableRefreshToken = false;
+    private volatile String realtimeTransport = "mqtt";
+    private volatile String realtimeUrl = "";
     private volatile Boolean forceDisableRealtimeFromExactAlarm = false;
     private volatile JSONObject customHeader;
     private volatile Handler appHandler;
@@ -162,6 +164,22 @@ public class QiscusAppComponent {
 
     public synchronized void setEnableRealtime(Boolean enableRealtime) {
         this.enableRealtime = enableRealtime;
+    }
+
+    public String getRealtimeTransport() {
+        return realtimeTransport;
+    }
+
+    public synchronized void setRealtimeTransport(String realtimeTransport) {
+        this.realtimeTransport = realtimeTransport == null ? "mqtt" : realtimeTransport;
+    }
+
+    public String getRealtimeUrl() {
+        return realtimeUrl;
+    }
+
+    public synchronized void setRealtimeUrl(String realtimeUrl) {
+        this.realtimeUrl = realtimeUrl == null ? "" : realtimeUrl;
     }
 
     public String getUsernameMQTT() {

@@ -258,6 +258,14 @@ public class QiscusInterceptor {
         }
     }
 
+    // debug logging only: the response line names the url and its body follows on the same
+    // thread (one call is logged on its own thread), so the flag is per thread
+    private static final ThreadLocal<Boolean> redactNextBody = new ThreadLocal<>();
+
+    static boolean isRealtimeTokenLine(String responseLine) {
+        return responseLine.contains("/realtime_token") || responseLine.contains("/realtime_room_token");
+    }
+
     public static HttpLoggingInterceptor makeLoggingInterceptor(boolean isDebug) {
         HttpLoggingInterceptor.Logger customLogger = message -> {
             if (message.startsWith("-->")) {
@@ -268,13 +276,16 @@ public class QiscusInterceptor {
                                 message);
             } else if (message.startsWith("<--")) {
                 // Response mulai
+                redactNextBody.set(isRealtimeTokenLine(message));
                 logLong("Qiscus API_RESPONSE",
                         "\n==============================\n" +
                                 "📥 RESPONSE START\n" +
                                 message);
             } else if (message.startsWith("{") || message.startsWith("[")) {
-                // Body JSON
-                logLong("Qiscus API_BODY", message);
+                // Body JSON; realtime socket/room tokens are never logged
+                logLong("Qiscus API_BODY", Boolean.TRUE.equals(redactNextBody.get())
+                        ? "<realtime token response redacted>" : message);
+                redactNextBody.remove();
             } else if (message.contains("END HTTP")) {
                 // End request/response
                 logLong("Qiscus API_LOG", message +
