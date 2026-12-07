@@ -60,6 +60,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -106,6 +108,9 @@ import rx.schedulers.Schedulers;
  * GitHub     : https://github.com/zetbaitsu
  */
 public class QiscusApi {
+    private static final int RTO_MAX_TRIES = 3;
+    private static final int RTO_INITIAL_DELAY_MS = 500;
+
     private OkHttpClient httpClient;
     private Api api;
     private String baseUrl;
@@ -130,6 +135,7 @@ public class QiscusApi {
                 .connectTimeout(60, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .addInterceptor(this::headersInterceptor)
+                .addInterceptor(this::rtoInterceptor)
                 .addInterceptor(
                         makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
                 );
@@ -165,6 +171,38 @@ public class QiscusApi {
 
     private Response headersInterceptor(Interceptor.Chain chain) throws IOException {
         return refreshToken(chain, createNewBuilder(chain));
+    }
+
+    /**
+     * Retries a request that timed out or could not connect, up to {@link #RTO_MAX_TRIES} tries in
+     * total with exponential backoff (500 ms, 1 s). Any other failure is thrown straight away.
+     */
+    private Response rtoInterceptor(Interceptor.Chain chain) throws IOException {
+        Request request = createNewBuilder(chain).build();
+        String requestKey = request.method() + "_" + request.url().encodedPath();
+        int tryCount = 0;
+        while (true) {
+            try {
+                return chain.proceed(request);
+            } catch (SocketTimeoutException | ConnectException e) {
+                tryCount++;
+                qiscusCore.getLogger().print("RTOCheck", "Request failed: " + requestKey
+                        + " | try " + tryCount + "/" + RTO_MAX_TRIES
+                        + " | error: " + e.getClass().getSimpleName());
+
+                if (tryCount >= RTO_MAX_TRIES) {
+                    throw new IOException("Request failed after " + tryCount + " retries", e);
+                }
+
+                long backoffDelay = (long) Math.pow(2, tryCount - 1) * RTO_INITIAL_DELAY_MS;
+                try {
+                    Thread.sleep(backoffDelay);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Retry interrupted", ex);
+                }
+            }
+        }
     }
 
     private Request.Builder createNewBuilder(Interceptor.Chain chain) {
@@ -1184,6 +1222,7 @@ public class QiscusApi {
                         .connectTimeout(60, TimeUnit.SECONDS)
                         .readTimeout(60, TimeUnit.SECONDS)
                         .addInterceptor(this::headersInterceptor)
+                        .addInterceptor(this::rtoInterceptor)
                         .addInterceptor(
                                 makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
                         )
@@ -1195,6 +1234,7 @@ public class QiscusApi {
                         .connectTimeout(60, TimeUnit.SECONDS)
                         .readTimeout(60, TimeUnit.SECONDS)
                         .addInterceptor(this::headersInterceptor)
+                        .addInterceptor(this::rtoInterceptor)
                         .addInterceptor(
                                 makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
                         )
