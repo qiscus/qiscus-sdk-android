@@ -66,6 +66,19 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
         }
     }
 
+    /**
+     * The comments table and the "older than" query read the timestamp; a message built by hand
+     * without one is stored with the current time instead of crashing.
+     */
+    private void ensureTimestamp(QMessage qMessage, String caller) {
+        if (qMessage.getTimestamp() == null) {
+            qMessage.setTimestamp(new Date());
+            qiscusCore.getErrorLogger().print("QiscusCore",
+                    "call the func getDataStore()." + caller + "() without set timestamp in messageId : "
+                            + qMessage.getId() + ", will overwrite with the current date");
+        }
+    }
+
     private boolean isDatabaseReady() {
         return sqLiteReadDatabase != null && sqLiteWriteDatabase != null;
     }
@@ -608,6 +621,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
     @Override
     public void add(QMessage qiscusMessage) {
         if (!isDatabaseReady()) return;
+        ensureTimestamp(qiscusMessage, "add");
         synchronized (dbLock) {
             sqLiteWriteDatabase.beginTransactionNonExclusive();
             try {
@@ -668,6 +682,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
     @Override
     public void update(QMessage qiscusMessage) {
         if (!isDatabaseReady()) return;
+        ensureTimestamp(qiscusMessage, "update");
         String where = QiscusDb.CommentTable.COLUMN_UNIQUE_ID + " = " + DatabaseUtils.sqlEscapeString(qiscusMessage.getUniqueId());
 
         synchronized (dbLock) {
@@ -705,6 +720,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
     @Override
     public void addOrUpdate(QMessage qiscusMessage) {
         if (!isDatabaseReady()) return;
+        ensureTimestamp(qiscusMessage, "addOrUpdate");
         synchronized (dbLock) {
             sqLiteWriteDatabase.beginTransactionNonExclusive();
             try {
@@ -1095,6 +1111,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
     @Override
     public List<QMessage> getOlderCommentsThan(QMessage qiscusMessage, long roomId, int limit) {
         if (!isDatabaseReady()) return new ArrayList<>();
+        ensureTimestamp(qiscusMessage, "getOlderCommentsThan");
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
