@@ -94,6 +94,7 @@ import retrofit2.converter.gson.GsonConverterFactory;
 import retrofit2.http.Body;
 import retrofit2.http.DELETE;
 import retrofit2.http.GET;
+import retrofit2.http.Header;
 import retrofit2.http.Headers;
 import retrofit2.http.PATCH;
 import retrofit2.http.POST;
@@ -102,6 +103,7 @@ import rx.Emitter;
 import rx.Observable;
 import rx.android.schedulers.AndroidSchedulers;
 import rx.exceptions.OnErrorThrowable;
+import rx.functions.Action2;
 import rx.schedulers.Schedulers;
 
 /**
@@ -113,6 +115,9 @@ import rx.schedulers.Schedulers;
 public class QiscusApi {
     private static final int RTO_MAX_TRIES = 3;
     private static final int RTO_INITIAL_DELAY_MS = 500;
+    static final String HEADER_APP_ID = "QISCUS-SDK-APP-ID";
+    static final String HEADER_TOKEN = "QISCUS-SDK-TOKEN";
+    static final String HEADER_USER_EMAIL = "QISCUS-SDK-USER-EMAIL";
 
     private OkHttpClient httpClient;
     private Api api;
@@ -183,7 +188,55 @@ public class QiscusApi {
     }
 
     private Response headersInterceptor(Interceptor.Chain chain) throws IOException {
-        return refreshToken(chain, createNewBuilder(chain));
+        String[] current = currentIdentity();
+        Request request = createNewBuilder(chain, current).build();
+        if (isForPreviousUser(chain.request(), current[0], current[1])) {
+            // made for a user who has logged out since (removeDeviceToken then clearUser): no token
+            // refresh and no unauthorized event for that user
+            return chain.proceed(request);
+        }
+        return refreshToken(chain, request);
+    }
+
+    /**
+     * The app id, user id and token the requests are sent with now: {app id, user id, token}, the
+     * user id and token empty when no user is set.
+     */
+    private String[] currentIdentity() {
+        boolean hasUser = qiscusCore.hasSetupUser();
+        return new String[]{
+                qiscusCore.getAppId(),
+                hasUser ? qiscusCore.getQiscusAccount().getId() : "",
+                hasUser ? qiscusCore.getToken() : ""
+        };
+    }
+
+    /**
+     * True when the request carries the identity headers of the user it was made for (see
+     * {@link #removeDeviceToken(String)}) and that user, or its app id, is not the current one
+     * anymore. Such a request keeps those headers instead of taking the current (empty) ones.
+     */
+    static boolean isForPreviousUser(Request request, String currentAppId, String currentUserId) {
+        String userId = request.header(HEADER_USER_EMAIL);
+        if (userId == null || userId.isEmpty()) {
+            return false;
+        }
+        String appId = request.header(HEADER_APP_ID);
+        return !userId.equals(currentUserId) || (appId != null && !appId.equals(currentAppId));
+    }
+
+    /**
+     * Sets the app id, token and user headers to the current ones, except on a request made for a
+     * previous user (see {@link #isForPreviousUser(Request, String, String)}), which keeps its own.
+     */
+    static Request.Builder applyIdentityHeaders(Request request, String appId, String userId, String token) {
+        Request.Builder builder = request.newBuilder();
+        if (!isForPreviousUser(request, appId, userId)) {
+            builder.header(HEADER_APP_ID, appId);
+            builder.header(HEADER_TOKEN, token);
+            builder.header(HEADER_USER_EMAIL, userId);
+        }
+        return builder;
     }
 
     /**
@@ -224,14 +277,11 @@ public class QiscusApi {
         }
     }
 
-    private Request.Builder createNewBuilder(Interceptor.Chain chain) {
+    private Request.Builder createNewBuilder(Interceptor.Chain chain, String[] current) {
 
-        Request.Builder builder = chain.request().newBuilder();
+        Request.Builder builder = applyIdentityHeaders(chain.request(), current[0], current[1], current[2]);
         JSONObject jsonCustomHeader = qiscusCore.getCustomHeader();
 
-        builder.header("QISCUS-SDK-APP-ID", qiscusCore.getAppId());
-        builder.header("QISCUS-SDK-TOKEN", qiscusCore.hasSetupUser() ? qiscusCore.getToken() : "");
-        builder.header("QISCUS-SDK-USER-EMAIL", qiscusCore.hasSetupUser() ? qiscusCore.getQiscusAccount().getId() : "");
         builder.header("QISCUS-SDK-VERSION", "ANDROID_" + BuildConfig.CHAT_CORE_VERSION_STRING);
         builder.header("QISCUS-SDK-PLATFORM", "ANDROID");
         builder.header("QISCUS-SDK-DEVICE-BRAND", Build.MANUFACTURER);
@@ -257,8 +307,8 @@ public class QiscusApi {
         return builder;
     }
 
-    private Response refreshToken(Interceptor.Chain chain, Request.Builder builder) throws IOException {
-        Response initialResponse = chain.proceed(builder.build());
+    private Response refreshToken(Interceptor.Chain chain, Request request) throws IOException {
+        Response initialResponse = chain.proceed(request);
 
         if (initialResponse != null
                 && (initialResponse.code() == UNAUTHORIZED
@@ -272,7 +322,7 @@ public class QiscusApi {
                 e.printStackTrace();
             } finally {
                 initialResponse = chain.proceed(
-                        createNewBuilder(chain).build()
+                        createNewBuilder(chain, currentIdentity()).build()
                 );
             }
         }
@@ -933,18 +983,30 @@ public class QiscusApi {
      * error is not retryable (see {@link #isRetryable(Throwable)}).
      */
     private <T> Observable<T> withRetry(String tag, Observable<T> source, @Nullable Runnable onRetry) {
+        return withRetry(source, (retryCount, throwable) -> {
+            qiscusCore.getErrorLogger().print(tag,
+                    "Retry " + retryCount + " after " + retryCount + " s: " + throwable.getMessage());
+            if (onRetry != null) {
+                onRetry.run();
+            }
+        });
+    }
+
+    /**
+     * See {@link #withRetry(String, Observable, Runnable)}. The wait runs on
+     * {@link Schedulers#io()}, so a retried upload/download (blocking network and file work) is
+     * subscribed again on an io thread, not on the computation scheduler that
+     * {@code Observable.timer} uses by default.
+     */
+    static <T> Observable<T> withRetry(Observable<T> source, Action2<Integer, Throwable> onRetry) {
         return source.retryWhen(errors -> errors
                 .zipWith(Observable.range(1, 3), (error, retryCount) -> new Pair<>(error, retryCount))
                 .flatMap(pair -> {
                     Throwable throwable = pair.first;
                     int retryCount = pair.second;
                     if (retryCount < 3 && isRetryable(throwable)) {
-                        qiscusCore.getErrorLogger().print(tag,
-                                "Retry " + retryCount + " after " + retryCount + " s: " + throwable.getMessage());
-                        if (onRetry != null) {
-                            onRetry.run();
-                        }
-                        return Observable.timer(retryCount, TimeUnit.SECONDS);
+                        onRetry.call(retryCount, throwable);
+                        return Observable.timer(retryCount, TimeUnit.SECONDS, Schedulers.io());
                     }
                     return Observable.error(throwable);
                 }));
@@ -1093,8 +1155,23 @@ public class QiscusApi {
                 .map(jsonElement -> null);
     }
 
+    /**
+     * The request is sent with the app id, user and token of the user set when this is called:
+     * {@link QiscusCore#clearUser()} right after it clears the user before the request runs on an
+     * io thread, and without its token the server would keep the device token on that user.
+     */
     public Observable<Void> removeDeviceToken(String token) {
-        return api.removeDeviceToken(QiscusHashMapUtil.removeFcmToken(token))
+        String appId = null;
+        String userId = null;
+        String userToken = null;
+        if (qiscusCore.hasSetupUser()) {
+            String[] current = currentIdentity();
+            appId = current[0];
+            userId = current[1];
+            userToken = current[2];
+        }
+        // null headers are left out: the interceptor then sends the current ones, as before
+        return api.removeDeviceToken(appId, userToken, userId, QiscusHashMapUtil.removeFcmToken(token))
                 .map(jsonElement -> null);
     }
 
@@ -1727,6 +1804,9 @@ public class QiscusApi {
         @Headers("Content-Type: application/json")
         @POST("api/v2/mobile/remove_user_device_token")
         Observable<JsonElement> removeDeviceToken(
+                @Header(HEADER_APP_ID) String appId,
+                @Header(HEADER_TOKEN) String token,
+                @Header(HEADER_USER_EMAIL) String userId,
                 @Body HashMap<String, Object> data
         );
 
