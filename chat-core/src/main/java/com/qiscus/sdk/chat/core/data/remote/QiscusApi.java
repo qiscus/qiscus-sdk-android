@@ -215,14 +215,14 @@ public class QiscusApi {
         Request.Builder builder = chain.request().newBuilder();
         JSONObject jsonCustomHeader = qiscusCore.getCustomHeader();
 
-        builder.addHeader("QISCUS-SDK-APP-ID", qiscusCore.getAppId());
-        builder.addHeader("QISCUS-SDK-TOKEN", qiscusCore.hasSetupUser() ? qiscusCore.getToken() : "");
-        builder.addHeader("QISCUS-SDK-USER-EMAIL", qiscusCore.hasSetupUser() ? qiscusCore.getQiscusAccount().getId() : "");
-        builder.addHeader("QISCUS-SDK-VERSION", "ANDROID_" + BuildConfig.CHAT_CORE_VERSION_STRING);
-        builder.addHeader("QISCUS-SDK-PLATFORM", "ANDROID");
-        builder.addHeader("QISCUS-SDK-DEVICE-BRAND", Build.MANUFACTURER);
-        builder.addHeader("QISCUS-SDK-DEVICE-MODEL", Build.MODEL);
-        builder.addHeader("QISCUS-SDK-DEVICE-OS-VERSION", BuildVersionUtil.OS_VERSION_NAME);
+        builder.header("QISCUS-SDK-APP-ID", qiscusCore.getAppId());
+        builder.header("QISCUS-SDK-TOKEN", qiscusCore.hasSetupUser() ? qiscusCore.getToken() : "");
+        builder.header("QISCUS-SDK-USER-EMAIL", qiscusCore.hasSetupUser() ? qiscusCore.getQiscusAccount().getId() : "");
+        builder.header("QISCUS-SDK-VERSION", "ANDROID_" + BuildConfig.CHAT_CORE_VERSION_STRING);
+        builder.header("QISCUS-SDK-PLATFORM", "ANDROID");
+        builder.header("QISCUS-SDK-DEVICE-BRAND", Build.MANUFACTURER);
+        builder.header("QISCUS-SDK-DEVICE-MODEL", Build.MODEL);
+        builder.header("QISCUS-SDK-DEVICE-OS-VERSION", BuildVersionUtil.OS_VERSION_NAME);
 
         if (jsonCustomHeader != null) {
             Iterator<String> keys = jsonCustomHeader.keys();
