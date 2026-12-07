@@ -59,6 +59,15 @@ public final class ExecutorPhoenixScheduler implements PhoenixScheduler {
         }
     }
 
+    /**
+     * Stops both threads (V3: the owning QiscusPusherApi was replaced by a new setup). Tasks
+     * posted afterwards are dropped.
+     */
+    public void shutdown() {
+        loop.shutdownNow();
+        io.shutdownNow();
+    }
+
     /** Class name only: a message could carry a url with a token. Goes to logcat on Android. */
     static void report(String where, Throwable t) {
         System.err.println("qiscus-phoenix " + where + " failed: " + t.getClass().getName());

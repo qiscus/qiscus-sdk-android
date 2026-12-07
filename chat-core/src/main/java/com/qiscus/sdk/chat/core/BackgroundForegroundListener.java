@@ -3,6 +3,7 @@ package com.qiscus.sdk.chat.core;
 import androidx.annotation.NonNull;
 import androidx.lifecycle.DefaultLifecycleObserver;
 import androidx.lifecycle.LifecycleOwner;
+import com.qiscus.sdk.chat.core.data.remote.phoenix.RealtimeTransportMode;
 import com.qiscus.sdk.chat.core.util.QiscusLogger;
 
 public class BackgroundForegroundListener implements DefaultLifecycleObserver {
@@ -27,6 +28,12 @@ public class BackgroundForegroundListener implements DefaultLifecycleObserver {
         foreground = true;
         if (!qiscusCore.getAndroidUtil().isMyServiceRunning() && !qiscusCore.isSyncServiceDisabledManually()) {
             qiscusCore.getQiscusMediator().getSyncTimer().startSchedule();
+        }
+        // Phoenix apps: catch a transport change missed while in the background (throttled,
+        // nothing happens for apps configured on "mqtt")
+        if (qiscusCore.hasSetupUser()
+                && qiscusCore.getRealtimeTransportMode() != RealtimeTransportMode.MQTT) {
+            qiscusCore.getPusherApi().onAppForeground();
         }
     }
 
