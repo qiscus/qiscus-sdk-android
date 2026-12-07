@@ -190,7 +190,7 @@ public class QiscusApi {
     private Response headersInterceptor(Interceptor.Chain chain) throws IOException {
         String[] current = currentIdentity();
         Request request = createNewBuilder(chain, current).build();
-        if (isForPreviousUser(chain.request(), current[0], current[1])) {
+        if (isForPreviousUser(chain.request(), current[0], current[1], current[2])) {
             // made for a user who has logged out since (removeDeviceToken then clearUser): no token
             // refresh and no unauthorized event for that user
             return chain.proceed(request);
@@ -203,35 +203,49 @@ public class QiscusApi {
      * user id and token empty when no user is set.
      */
     private String[] currentIdentity() {
-        boolean hasUser = qiscusCore.hasSetupUser();
-        return new String[]{
-                qiscusCore.getAppId(),
-                hasUser ? qiscusCore.getQiscusAccount().getId() : "",
-                hasUser ? qiscusCore.getToken() : ""
-        };
+        String appId = qiscusCore.getAppId();
+        String userId = "";
+        String token = "";
+        if (qiscusCore.hasSetupUser()) {
+            try {
+                userId = qiscusCore.getQiscusAccount().getId();
+                token = qiscusCore.getToken();
+            } catch (RuntimeException e) {
+                // clearUser ran between the checks (it can run on another thread): no user
+                userId = "";
+                token = "";
+            }
+        }
+        return new String[]{appId, userId, token};
     }
 
     /**
      * True when the request carries the identity headers of the user it was made for (see
      * {@link #removeDeviceToken(String)}) and that user, or its app id, is not the current one
-     * anymore. Such a request keeps those headers instead of taking the current (empty) ones.
+     * anymore, or has no token anymore (cleared while the identity was read). Such a request
+     * keeps those headers instead of taking the current (empty) ones.
      */
-    static boolean isForPreviousUser(Request request, String currentAppId, String currentUserId) {
+    static boolean isForPreviousUser(Request request, String currentAppId, String currentUserId,
+                                     String currentToken) {
         String userId = request.header(HEADER_USER_EMAIL);
         if (userId == null || userId.isEmpty()) {
             return false;
         }
         String appId = request.header(HEADER_APP_ID);
-        return !userId.equals(currentUserId) || (appId != null && !appId.equals(currentAppId));
+        String token = request.header(HEADER_TOKEN);
+        return !userId.equals(currentUserId)
+                || (appId != null && !appId.equals(currentAppId))
+                || (token != null && !token.isEmpty() && (currentToken == null || currentToken.isEmpty()));
     }
 
     /**
      * Sets the app id, token and user headers to the current ones, except on a request made for a
-     * previous user (see {@link #isForPreviousUser(Request, String, String)}), which keeps its own.
+     * previous user (see {@link #isForPreviousUser(Request, String, String, String)}), which keeps
+     * its own.
      */
     static Request.Builder applyIdentityHeaders(Request request, String appId, String userId, String token) {
         Request.Builder builder = request.newBuilder();
-        if (!isForPreviousUser(request, appId, userId)) {
+        if (!isForPreviousUser(request, appId, userId, token)) {
             builder.header(HEADER_APP_ID, appId);
             builder.header(HEADER_TOKEN, token);
             builder.header(HEADER_USER_EMAIL, userId);
@@ -1157,8 +1171,10 @@ public class QiscusApi {
 
     /**
      * The request is sent with the app id, user and token of the user set when this is called:
-     * {@link QiscusCore#clearUser()} right after it clears the user before the request runs on an
-     * io thread, and without its token the server would keep the device token on that user.
+     * {@link QiscusCore#clearUser()} right after it (refresh token off) clears the user before the
+     * request runs on an io thread, and without its token the server would keep the device token on
+     * that user. With refresh token on, clearUser sends logout in parallel and clears the user only
+     * after logout answers, so the request normally still runs as the current user.
      */
     public Observable<Void> removeDeviceToken(String token) {
         String appId = null;

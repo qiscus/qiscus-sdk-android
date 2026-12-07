@@ -43,7 +43,7 @@ public class QiscusApiIdentityHeadersTest {
                 "app", "alice", "t-alice");
         // no user set: empty token and user, as before
         assertIdentity(QiscusApi.applyIdentityHeaders(plain(), "app", "", "").build(), "app", "", "");
-        assertFalse(QiscusApi.isForPreviousUser(plain(), "app", ""));
+        assertFalse(QiscusApi.isForPreviousUser(plain(), "app", "", ""));
     }
 
     @Test
@@ -51,18 +51,23 @@ public class QiscusApiIdentityHeadersTest {
         Request request = pinned("app", "alice", "t-alice");
 
         // clearUser() ran before the request did
-        assertTrue(QiscusApi.isForPreviousUser(request, "app", ""));
+        assertTrue(QiscusApi.isForPreviousUser(request, "app", "", ""));
         assertIdentity(QiscusApi.applyIdentityHeaders(request, "app", "", "").build(),
                 "app", "alice", "t-alice");
 
         // another user has logged in since
-        assertTrue(QiscusApi.isForPreviousUser(request, "app", "bob"));
+        assertTrue(QiscusApi.isForPreviousUser(request, "app", "bob", "t-bob"));
         assertIdentity(QiscusApi.applyIdentityHeaders(request, "app", "bob", "t-bob").build(),
                 "app", "alice", "t-alice");
 
         // same user id on another app id
-        assertTrue(QiscusApi.isForPreviousUser(request, "other-app", "alice"));
+        assertTrue(QiscusApi.isForPreviousUser(request, "other-app", "alice", "t-other"));
         assertIdentity(QiscusApi.applyIdentityHeaders(request, "other-app", "alice", "t-other").build(),
+                "app", "alice", "t-alice");
+
+        // clearUser ran while the identity was read: the user id is still there, the token is not
+        assertTrue(QiscusApi.isForPreviousUser(request, "app", "alice", ""));
+        assertIdentity(QiscusApi.applyIdentityHeaders(request, "app", "alice", "").build(),
                 "app", "alice", "t-alice");
     }
 
@@ -70,7 +75,7 @@ public class QiscusApiIdentityHeadersTest {
     public void aRequestPinnedToTheCurrentUserTakesTheCurrentToken() {
         // the token was refreshed between the call and the request
         Request request = pinned("app", "alice", "t-old");
-        assertFalse(QiscusApi.isForPreviousUser(request, "app", "alice"));
+        assertFalse(QiscusApi.isForPreviousUser(request, "app", "alice", "t-new"));
         assertIdentity(QiscusApi.applyIdentityHeaders(request, "app", "alice", "t-new").build(),
                 "app", "alice", "t-new");
     }
