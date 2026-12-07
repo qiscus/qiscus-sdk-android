@@ -975,7 +975,7 @@ public class QiscusApi {
     }
 
     public Observable<Void> removeDeviceToken(String token) {
-        return api.registerFcmToken(QiscusHashMapUtil.removeFcmToken(token))
+        return api.removeDeviceToken(QiscusHashMapUtil.removeFcmToken(token))
                 .map(jsonElement -> null);
     }
 
