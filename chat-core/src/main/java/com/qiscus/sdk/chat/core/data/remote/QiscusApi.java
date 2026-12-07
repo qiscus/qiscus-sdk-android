@@ -85,6 +85,7 @@ import okhttp3.logging.HttpLoggingInterceptor;
 import okio.BufferedSink;
 import okio.Okio;
 import okio.Source;
+import retrofit2.HttpException;
 import retrofit2.Retrofit;
 import retrofit2.adapter.rxjava.RxJavaCallAdapterFactory;
 import retrofit2.converter.gson.GsonConverterFactory;
@@ -276,25 +277,62 @@ public class QiscusApi {
         JSONObject jsonObject = jsonResponse.getJSONObject("error");
 
         autoRefreshToken(code, jsonObject);
-        sendEvent(code, jsonObject);
     }
 
+    /**
+     * An expired token is refreshed when auto refresh is on; the app only hears about it when the
+     * refresh succeeds (200) or when it has to log in again (401). Any other unauthorized answer
+     * is forwarded to the app as is.
+     */
     private void autoRefreshToken(int code, JSONObject jsonObject) throws JSONException {
         if (qiscusCore.isAutoRefreshToken()
                 && code == EXPIRED_TOKEN
                 && jsonObject.getString("message").equals(TOKEN_EXPIRED_MESSAGE)
         ) {
-            qiscusCore.refreshToken(null);
+            qiscusCore.refreshToken(new QiscusCore.SetRefreshTokenListener() {
+                @Override
+                public void onSuccess(QiscusRefreshToken refreshToken) {
+                    EventBus.getDefault().post(new QiscusRefreshTokenEvent(200, "Success"));
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    postRefreshTokenFailure(throwable);
+                }
+            });
+        } else {
+            sendEvent(code, jsonObject);
         }
     }
 
-    private void sendEvent(int code, JSONObject jsonObject)  throws JSONException {
-        if (jsonObject.getString("message").contains(UNAUTHORIZED_MESSAGE)) {
-            EventBus.getDefault().post(
-                    new QiscusRefreshTokenEvent(
-                            code, jsonObject.getString("message")
-                    )
-            );
+    private void postRefreshTokenFailure(Throwable throwable) {
+        try {
+            if (throwable instanceof HttpException) {
+                HttpException httpEx = (HttpException) throwable;
+                retrofit2.Response<?> response = httpEx.response();
+                if (response != null && response.errorBody() != null) {
+                    JSONObject jsonObject = new JSONObject(response.errorBody().string());
+                    String message = jsonObject.getJSONObject("error").getString("message");
+                    int status = jsonObject.getInt("status");
+
+                    if (!(status == 401 && "refresh token invalid".equals(message))) {
+                        // need to relogin
+                        EventBus.getDefault().post(new QiscusRefreshTokenEvent(401, "Unauthorized"));
+                    }
+                } else {
+                    EventBus.getDefault().post(new QiscusRefreshTokenEvent(httpEx.code(), "Unauthorized"));
+                }
+            }
+        } catch (Exception e) {
+            qiscusCore.getErrorLogger().print(e);
+            EventBus.getDefault().post(new QiscusRefreshTokenEvent(403, "Unauthorized"));
+        }
+    }
+
+    private void sendEvent(int code, JSONObject jsonObject) throws JSONException {
+        String message = jsonObject.getString("message");
+        if (message.contains(UNAUTHORIZED_MESSAGE) || message.contains(TOKEN_EXPIRED_MESSAGE)) {
+            EventBus.getDefault().post(new QiscusRefreshTokenEvent(code, message));
         }
     }
 
