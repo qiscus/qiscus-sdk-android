@@ -2079,7 +2079,8 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
      * {@link #REALTIME_CONFIG_REFRESH_MIN_MS} unless forced. Covers what transport_changed alone
      * cannot: a missed event (socket closed, app in background), a failed reload, a sticky MQTT
      * fallback in "both", and a socket token answered 404 (app no longer on phoenix/both).
-     * Apps configured on "mqtt" are never reloaded from here (unchanged behaviour).
+     * Apps configured on "mqtt" are only reloaded from here while their last /config failed
+     * (see {@link #isRealtimeConfigRefreshDue}).
      */
     private void refreshRealtimeConfigIfDue(String reason, boolean force) {
         if (released || !qiscusCore.hasSetupUser()) {

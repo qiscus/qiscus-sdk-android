@@ -25,4 +25,12 @@ public class QiscusCoreStoredRealtimeConfigTest {
         assertEquals("", QiscusCore.storedRealtimeUrl(null));
         assertEquals("", QiscusCore.storedRealtimeUrl("ws://rt.example.com"));
     }
+
+    @Test
+    public void anUnknownTransportKeepsTheRememberedOne() {
+        org.junit.Assert.assertTrue(QiscusCore.keepRememberedTransport(false, true));
+        // nothing remembered (first run, or a server without realtime_transport): apply as is
+        org.junit.Assert.assertFalse(QiscusCore.keepRememberedTransport(false, false));
+        org.junit.Assert.assertFalse(QiscusCore.keepRememberedTransport(true, true));
+    }
 }

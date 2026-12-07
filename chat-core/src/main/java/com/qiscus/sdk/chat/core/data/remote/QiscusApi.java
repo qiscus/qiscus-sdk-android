@@ -297,9 +297,6 @@ public class QiscusApi {
                 && code == EXPIRED_TOKEN
                 && jsonObject.getString("message").equals(TOKEN_EXPIRED_MESSAGE)
         ) {
-            // the refresh token this call uses: a "refresh token invalid" answer only means the
-            // user must log in again when no parallel refresh replaced it meanwhile
-            final String usedRefreshToken = currentRefreshToken();
             qiscusCore.refreshToken(new QiscusCore.SetRefreshTokenListener() {
                 @Override
                 public void onSuccess(QiscusRefreshToken refreshToken) {
@@ -308,28 +305,22 @@ public class QiscusApi {
 
                 @Override
                 public void onError(Throwable throwable) {
-                    if (!(throwable instanceof HttpException)) {
-                        qiscusCore.getErrorLogger().print("RefreshToken", throwable);
-                    }
-                    String current = currentRefreshToken();
-                    boolean unchanged = current != null && current.equals(usedRefreshToken);
-                    QiscusRefreshTokenEvent event = refreshFailureEvent(throwable, unchanged);
-                    if (event != null) {
-                        EventBus.getDefault().post(event);
-                    }
+                    // not called: the failure listener below gets it
+                }
+            }, (throwable, refreshTokenReplaced) -> {
+                // runs once no other refresh of this core is in flight, so a "refresh token
+                // invalid" answer caused by a parallel refresh that rotated the token is seen as
+                // replaced (stale), not as "log in again"
+                if (!(throwable instanceof HttpException)) {
+                    qiscusCore.getErrorLogger().print("RefreshToken", throwable);
+                }
+                QiscusRefreshTokenEvent event = refreshFailureEvent(throwable, !refreshTokenReplaced);
+                if (event != null) {
+                    EventBus.getDefault().post(event);
                 }
             });
         } else {
             sendEvent(code, jsonObject);
-        }
-    }
-
-    @Nullable
-    private String currentRefreshToken() {
-        try {
-            return qiscusCore.hasSetupUser() ? qiscusCore.getRefreshToken() : null;
-        } catch (RuntimeException e) {
-            return null;
         }
     }
 

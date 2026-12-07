@@ -101,6 +101,9 @@ public class QiscusResendCommentHelper {
 
         EventBus.getDefault().post(new QMessageResendEvent(qMessage));
 
+        // registered before subscribing: a send that fails right away (e.g. a refused reply)
+        // runs commentFail on the io thread, which must find and clear these entries
+        processingComment.add(qMessage.getUniqueId());
         Subscription subscription = qiscusCore.getApi().sendMessage(qMessage)
                 .doOnNext(this::commentSuccess)
                 .doOnError(throwable -> commentFail(throwable, qMessage))
@@ -111,8 +114,9 @@ public class QiscusResendCommentHelper {
                     EventBus.getDefault().post(new QMessageReceivedEvent(commentSend));
                 }, qiscusCore.getErrorLogger()::print);
 
-        pendingTask.put(qMessage.getUniqueId(), subscription);
-        processingComment.add(qMessage.getUniqueId());
+        if (!subscription.isUnsubscribed()) {
+            pendingTask.put(qMessage.getUniqueId(), subscription);
+        }
     }
 
     private void resendFile(QMessage qMessage) {

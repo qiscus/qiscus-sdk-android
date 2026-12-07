@@ -28,6 +28,7 @@ import android.os.Handler;
 import android.text.format.DateUtils;
 
 import androidx.annotation.RequiresApi;
+import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
 import androidx.lifecycle.ProcessLifecycleOwner;
 import androidx.security.crypto.EncryptedSharedPreferences;
@@ -122,6 +123,7 @@ public class QiscusCore {
     // true while the last /config of this setup failed: the transport in use is the remembered one
     // (or mqtt), so a later reload must still be allowed for apps that look like "mqtt"
     private volatile boolean realtimeConfigStale;
+    private final RefreshTracker refreshTracker = new RefreshTracker();
     private final AtomicBoolean realtimeReloadInFlight = new AtomicBoolean();
     private volatile Runnable pendingRealtimeReload;
     private static final int RELOAD_CONFIG_MAX_ATTEMPTS = 3;
@@ -417,14 +419,32 @@ public class QiscusCore {
      * broker); this SDK speaks Phoenix, so realtime stays on when the gateway is usable.
      */
     private void applyRealtimeTransportConfig(QiscusAppConfig appConfig) {
-        RealtimeTransportMode configured = RealtimeTransportMode.fromConfig(appConfig.getRealtimeTransport());
+        boolean known = appConfig.isRealtimeTransportKnown();
+        if (keepRememberedTransport(known, localDataManager.getRealtimeTransport() != null)) {
+            // "unknown" (an sdk-api pod whose route table is not loaded): keep the transport this
+            // app id was on, and keep trying /config (it must not overwrite a remembered
+            // "phoenix" with the "mqtt" it parses to)
+            realtimeConfigStale = true;
+        } else {
+            realtimeTransport = appConfig.getRealtimeTransport() == null ? "mqtt" : appConfig.getRealtimeTransport();
+            realtimeUrl = appConfig.getRealtimeUrl() == null ? "" : appConfig.getRealtimeUrl();
+            realtimeConfigStale = false;
+            if (known) {
+                localDataManager.setRealtimeConfig(realtimeTransport, realtimeUrl);
+            }
+        }
+        RealtimeTransportMode configured = RealtimeTransportMode.fromConfig(realtimeTransport);
         enableRealtime = RealtimeTransportMode.realtimeEnabled(
-                appConfig.getEnableRealtime(), configured, appConfig.getRealtimeUrl());
-        realtimeTransport = appConfig.getRealtimeTransport() == null ? "mqtt" : appConfig.getRealtimeTransport();
-        realtimeUrl = appConfig.getRealtimeUrl() == null ? "" : appConfig.getRealtimeUrl();
-        realtimeConfigStale = false;
-        localDataManager.setRealtimeConfig(realtimeTransport, realtimeUrl);
+                appConfig.getEnableRealtime(), configured, realtimeUrl);
         getPusherApi().onRealtimeConfigChanged();
+    }
+
+    /**
+     * @return true when a /config answer without a known realtime_transport must not replace the
+     * transport remembered for this app id
+     */
+    static boolean keepRememberedTransport(boolean transportKnown, boolean hasRememberedTransport) {
+        return !transportKnown && hasRememberedTransport;
     }
 
     /**
@@ -783,17 +803,68 @@ public class QiscusCore {
      */
 
     public void refreshToken(SetRefreshTokenListener listener) {
+        refreshToken(listener, null);
+    }
+
+    /**
+     * Called back when a refresh failed, once no other refresh of this QiscusCore is running.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public interface RefreshFailureListener {
+        /**
+         * @param refreshTokenReplaced true when the stored refresh token is no longer the one
+         *                             this refresh sent (a parallel refresh saved a new one, or
+         *                             the user logged out): its failure is then stale
+         */
+        void onRefreshFailed(Throwable throwable, boolean refreshTokenReplaced);
+    }
+
+    /**
+     * Same as {@link #refreshToken(SetRefreshTokenListener)}; on failure {@code onFailure} is
+     * called instead of {@code listener.onError}, after every other refresh in flight ended.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public void refreshToken(SetRefreshTokenListener listener, @Nullable RefreshFailureListener onFailure) {
         if (hasSetupUser()) {
             QAccount account = localDataManager.getAccountInfo();
-            qiscusMediator.getApi().refreshToken(account.getId(), account.getRefreshToken())
+            final String sentRefreshToken = account.getRefreshToken();
+            refreshTracker.begin();
+            qiscusMediator.getApi().refreshToken(account.getId(), sentRefreshToken)
                     .doOnNext(this::saveRefreshToken)
                     .observeOn(AndroidSchedulers.mainThread())
                     .subscribe(refreshToken -> {
+                        runAll(refreshTracker.end());
                         if (listener != null) listener.onSuccess(refreshToken);
                     }, throwable -> {
-                        if (listener != null) listener.onError(throwable);
+                        runAll(refreshTracker.end());
+                        if (onFailure == null) {
+                            if (listener != null) listener.onError(throwable);
+                            return;
+                        }
+                        Runnable report = () -> onFailure.onRefreshFailed(throwable,
+                                !sentRefreshTokenStillStored(sentRefreshToken));
+                        if (refreshTracker.runWhenSettled(report)) {
+                            report.run();
+                        }
                     });
+        }
+    }
 
+    private static void runAll(java.util.List<Runnable> work) {
+        for (Runnable runnable : work) {
+            runnable.run();
+        }
+    }
+
+    private boolean sentRefreshTokenStillStored(String sentRefreshToken) {
+        try {
+            if (!hasSetupUser()) {
+                return false;
+            }
+            String stored = localDataManager.getAccountInfo().getRefreshToken();
+            return stored != null && stored.equals(sentRefreshToken);
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
