@@ -575,6 +575,14 @@ public class QiscusApi {
                 .map(jsonElement -> QiscusApiParser.parseQMessage(jsonElement, roomId));
     }
 
+    public Observable<QMessage> getPreviousMessagesById(long roomId, int limit) {
+        return getPreviousMessagesById(roomId, limit, 0);
+    }
+
+    public Observable<QMessage> getNextMessagesById(long roomId, int limit) {
+        return getNextMessagesById(roomId, limit, 0);
+    }
+
     public Observable<QMessage> getPreviousMessagesById(long roomId, int limit, long messageId) {
         Long messageId1 = messageId;
         if (messageId1 == 0) {
@@ -1534,7 +1542,7 @@ public class QiscusApi {
         @GET("api/v2/mobile/load_comments")
         Observable<JsonElement> getComments(
                 @Query("topic_id") long roomId,
-                @Query("last_comment_id") long lastCommentId,
+                @Query("last_comment_id") Long lastCommentId,
                 @Query("after") boolean after,
                 @Query("limit") int limit
         );
