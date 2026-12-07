@@ -1,5 +1,7 @@
 package com.qiscus.sdk.chat.core.mediator;
 
+import androidx.lifecycle.ProcessLifecycleOwner;
+
 import com.qiscus.sdk.chat.core.BackgroundForegroundListener;
 import com.qiscus.sdk.chat.core.QiscusActivityCallback;
 import com.qiscus.sdk.chat.core.QiscusCore;
@@ -55,6 +57,24 @@ public class QiscusMediator implements IQiscusMediator {
         QiscusConst.setApps(qiscusCore.getApps());
         QiscusConst.setAppsName(qiscusCore.getApps().getApplicationInfo().
                 loadLabel(qiscusCore.getApps().getPackageManager()).toString());
+    }
+
+    /**
+     * Stops what this mediator started (realtime connection, sync timer, lifecycle observer);
+     * called when the QiscusCore is set up again and gets a new mediator.
+     */
+    public void release() {
+        if (pusherApi != null) {
+            pusherApi.release();
+        }
+        if (syncTimer != null) {
+            syncTimer.destroy();
+        }
+        if (activityCallback != null) {
+            BackgroundForegroundListener observer = activityCallback;
+            QiscusAndroidUtil.runOnUIThread(() ->
+                    ProcessLifecycleOwner.get().getLifecycle().removeObserver(observer));
+        }
     }
 
     public QiscusApi getApi() {

@@ -565,6 +565,17 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
         stopUserStatus();
     }
 
+    /**
+     * Disconnects and stops listening to SDK events for good; called when the QiscusCore is set
+     * up again and this instance is replaced.
+     */
+    public void release() {
+        disconnect();
+        if (EventBus.getDefault().isRegistered(this)) {
+            EventBus.getDefault().unregister(this);
+        }
+    }
+
     private void listenComment() {
         if (!qiscusCore.getEnableRealtime() || !qiscusCore.getStatusRealtimeEnableDisable()) {
             return;

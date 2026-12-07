@@ -72,6 +72,7 @@ import java.util.Date;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 
 import rx.Observable;
+import rx.Subscription;
 import rx.android.schedulers.AndroidSchedulers;
 import rx.functions.Action1;
 import rx.schedulers.Schedulers;
@@ -111,6 +112,7 @@ public class QiscusCore {
     private Boolean enableRefreshToken = false;
     private String usernameMQTT = "";
     private String paswordMQTT = "";
+    private Subscription appConfigSubscription;
     public QiscusCore() {
     }
 
@@ -236,6 +238,12 @@ public class QiscusCore {
     public void initWithCustomServer(Application application, String qiscusAppId, String serverBaseUrl,
                                      String mqttBrokerUrl, boolean enableMqttLB, String baseURLLB, String localPrefKey) {
 
+        if (qiscusMediator != null) {
+            // set up again: stop the previous realtime client and sync timer, they would keep
+            // running next to the new ones
+            qiscusMediator.release();
+        }
+
         appInstance = application;
         appId = qiscusAppId;
 
@@ -281,7 +289,12 @@ public class QiscusCore {
     }
 
     private void getAppConfig() {
-        getApi().getAppConfig()
+        // a repeated setup must not let the answer of the previous /config call win
+        if (appConfigSubscription != null && !appConfigSubscription.isUnsubscribed()) {
+            appConfigSubscription.unsubscribe();
+        }
+
+        appConfigSubscription = getApi().getAppConfig()
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(appConfig -> {
@@ -344,11 +357,18 @@ public class QiscusCore {
                         autoRefreshToken();
                     }
 
+                    // reconnect with the broker (and credentials) of this config
+                    if (getPusherApi().isConnected()) {
+                        getPusherApi().disconnect();
+                    }
                     getPusherApi().initConnect(this);
 
                     ProcessLifecycleOwner.get().getLifecycle().addObserver(qiscusMediator.getActivityCallback());
 
                 }, throwable -> {
+                    if (getPusherApi().isConnected()) {
+                        getPusherApi().disconnect();
+                    }
                     getErrorLogger().print(throwable);
                     getApi().reInitiateInstance();
                     setCacheMqttBrokerUrl(mqttBrokerUrl, false);
