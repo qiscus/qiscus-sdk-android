@@ -607,6 +607,10 @@ public class QiscusApi {
 
     @Deprecated
     public Observable<QMessage> postComment(QMessage qMessage) {
+        if (isReplyToSystemEvent(qMessage)) {
+            return Observable.error(new Error("can't reply on system_event type"));
+        }
+
         qiscusCore.getChatConfig().getCommentSendingInterceptor().sendComment(qMessage);
         return api.postComment(QiscusHashMapUtil.postComment(qMessage))
                 .map(jsonElement -> {
@@ -665,6 +669,19 @@ public class QiscusApi {
                 .doOnNext(comment -> EventBus.getDefault().post(new QMessageSentEvent(comment)));
     }
 
+    private static boolean isReplyToSystemEvent(QMessage message) {
+        if (message.getType() != QMessage.Type.REPLY
+                || message.getPayload() == null || message.getPayload().isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject payload = new JSONObject(message.getPayload());
+            return payload.optString("replied_comment_type").equals("system_event");
+        } catch (JSONException e) {
+            return false;
+        }
+    }
+
     public Observable<QMessage> updateMessage(QMessage message) {
 
         return api.postUpdateComment(QiscusHashMapUtil.updateComment(message, qiscusCore.getQiscusAccount().getToken()))
@@ -676,6 +693,10 @@ public class QiscusApi {
     }
 
     public Observable<QMessage> sendMessage(QMessage message) {
+        if (isReplyToSystemEvent(message)) {
+            return Observable.error(new Error("can't reply on system_event type"));
+        }
+
         qiscusCore.getChatConfig().getCommentSendingInterceptor().sendComment(message);
         return api.postComment(QiscusHashMapUtil.postComment(message))
                 .map(jsonElement -> {
