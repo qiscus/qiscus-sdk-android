@@ -682,7 +682,7 @@ public class QiscusApi {
     @Deprecated
     public Observable<QMessage> postComment(QMessage qMessage) {
         if (isReplyToSystemEvent(qMessage)) {
-            return Observable.error(new Error("can't reply on system_event type"));
+            return Observable.error(new QiscusReplyNotAllowedException("can't reply on system_event type"));
         }
 
         qiscusCore.getChatConfig().getCommentSendingInterceptor().sendComment(qMessage);
@@ -770,7 +770,7 @@ public class QiscusApi {
 
     public Observable<QMessage> sendMessage(QMessage message) {
         if (isReplyToSystemEvent(message)) {
-            return Observable.error(new Error("can't reply on system_event type"));
+            return Observable.error(new QiscusReplyNotAllowedException("can't reply on system_event type"));
         }
 
         qiscusCore.getChatConfig().getCommentSendingInterceptor().sendComment(message);
@@ -922,7 +922,7 @@ public class QiscusApi {
      * again: only network errors and server errors are worth another upload/download.
      */
     static boolean isRetryable(Throwable throwable) {
-        if (throwable instanceof Error) {
+        if (throwable instanceof Error || throwable instanceof QiscusReplyNotAllowedException) {
             return false; // e.g. "can't reply on system_event type"
         }
         if (throwable instanceof HttpException) {

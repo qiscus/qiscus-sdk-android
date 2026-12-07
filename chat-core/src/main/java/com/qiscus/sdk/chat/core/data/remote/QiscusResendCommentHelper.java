@@ -189,7 +189,10 @@ public class QiscusResendCommentHelper {
                 //if throwable from JSONException, e.g response from server not json as expected
                 (throwable instanceof JSONException) ||
                 // if attachment type
-                qMessage.isAttachment());
+                qMessage.isAttachment() ||
+                // fails the same way again (e.g. a reply to a system_event message): resending it
+                // every cycle would also block the other pending messages
+                !QiscusApi.isRetryable(throwable));
     }
 
     private void commentFail(Throwable throwable, QMessage qMessage) {

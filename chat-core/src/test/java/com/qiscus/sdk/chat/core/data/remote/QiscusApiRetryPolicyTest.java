@@ -35,5 +35,6 @@ public class QiscusApiRetryPolicyTest {
         assertFalse(QiscusApi.isRetryable(new IOException("HTTP Error 404: not found")));
         assertFalse(QiscusApi.isRetryable(http(422)));
         assertFalse(QiscusApi.isRetryable(new Error("can't reply on system_event type")));
+        assertFalse(QiscusApi.isRetryable(new QiscusReplyNotAllowedException("can't reply on system_event type")));
     }
 }
