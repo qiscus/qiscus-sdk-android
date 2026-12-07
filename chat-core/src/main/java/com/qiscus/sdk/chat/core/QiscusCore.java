@@ -1654,6 +1654,7 @@ public class QiscusCore {
         private void clearData() {
             sharedPreferences.edit().clear().apply();
             setToken("");
+            setRefreshToken("");
         }
     }
 
