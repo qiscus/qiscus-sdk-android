@@ -21,6 +21,9 @@ public class QiscusSyncTimer {
     private static final String TAG = QiscusSyncTimer.class.getSimpleName();
     private QiscusCore qiscusCore;
     private Timer timer;
+    // set when the QiscusCore is set up again and this timer is replaced; a running timer task
+    // must not reschedule itself afterwards (it would keep syncing forever)
+    private volatile boolean destroyed = false;
 
     public QiscusSyncTimer(QiscusCore qiscusCore) {
         this.qiscusCore = qiscusCore;
@@ -28,7 +31,10 @@ public class QiscusSyncTimer {
         syncJob(qiscusCore.getApps());
     }
 
-    public void syncJob(Context context) {
+    public synchronized void syncJob(Context context) {
+        if (destroyed) {
+            return;
+        }
         long period = qiscusCore.getHeartBeat();
         qiscusCore.getLogger().print(TAG, "syncTimer...");
 
@@ -42,8 +48,9 @@ public class QiscusSyncTimer {
             timer = new Timer();
             timer.schedule(new TimerTask() {
                 public void run() {
-                    // time ran out.
-                    newSchedule(context);
+                    if (!destroyed) {
+                        newSchedule(context);
+                    }
                 }
             }, period);
         } catch (IllegalStateException e) {
@@ -54,6 +61,9 @@ public class QiscusSyncTimer {
     }
 
     private void newSchedule(Context context) {
+        if (destroyed) {
+            return;
+        }
         qiscusCore.getLogger().print(TAG, "Job started...");
 
         if (qiscusCore.hasSetupUser() && !qiscusCore.getPusherApi().isConnected()) {
@@ -105,13 +115,26 @@ public class QiscusSyncTimer {
     private void scheduleSync() {
         if (qiscusCore.isOnForeground()) {
             if (qiscusCore.getEnableSync()) {
+                // sync_event runs after the comment sync completes (see syncComments)
                 syncComments();
-            }
-
-            if (qiscusCore.getEnableSyncEvent()){
+                if (qiscusCore.getDataStore().getLatestComment() == null && qiscusCore.isAutoRefreshToken()) {
+                    // nothing synced yet: a profile call lets an expired token be refreshed
+                    getProfile();
+                }
+            } else if (qiscusCore.getEnableSyncEvent()) {
                 syncEvents();
             }
         }
+    }
+
+    private void getProfile() {
+        qiscusCore.getApi().getUserData()
+                .subscribeOn(Schedulers.io())
+                .subscribe(qAccount -> {
+                }, throwable -> {
+                    qiscusCore.getErrorLogger().print(throwable);
+                    qiscusCore.getLogger().print("getProfile from sync failed...");
+                });
     }
 
     private void syncEvents() {
@@ -130,6 +153,9 @@ public class QiscusSyncTimer {
                 .doOnCompleted(() -> {
                     EventBus.getDefault().post((QiscusSyncEvent.COMPLETED));
                     qiscusCore.getLogger().print("Sync completed...");
+                    if (qiscusCore.getEnableSyncEvent()) {
+                        syncEvents();
+                    }
                 })
                 .subscribeOn(Schedulers.io())
                 .subscribe(qiscusCore.getPusherApi()::handleReceivedComment, throwable -> {
@@ -139,7 +165,15 @@ public class QiscusSyncTimer {
                 });
     }
 
-    private void stopSync() {
+    /**
+     * Stops this timer for good (the QiscusCore was set up again and has a new one).
+     */
+    public synchronized void destroy() {
+        destroyed = true;
+        stopSync();
+    }
+
+    private synchronized void stopSync() {
         if (timer != null) {
             try {
                 timer.cancel();
