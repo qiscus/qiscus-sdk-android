@@ -34,6 +34,7 @@ import com.qiscus.sdk.chat.core.data.model.QiscusMQTT;
 import com.qiscus.sdk.chat.core.data.model.QiscusNonce;
 import com.qiscus.sdk.chat.core.data.model.QiscusRealtimeStatus;
 import com.qiscus.sdk.chat.core.data.model.QiscusRefreshToken;
+import com.qiscus.sdk.chat.core.data.remote.phoenix.RealtimeTransportMode;
 import com.qiscus.sdk.chat.core.util.QiscusTextUtil;
 
 import org.json.JSONException;
@@ -515,11 +516,64 @@ final class QiscusApiParser {
                 appConfig.setIsEnableRefreshToken(false);
             }
 
+            // realtime gateway (Phoenix): anything unknown means MQTT, only wss:// urls are accepted
+            String rawTransport = optString(results, "realtime_transport");
+            appConfig.setRealtimeTransport(RealtimeTransportMode
+                    .fromConfig(rawTransport)
+                    .name().toLowerCase(java.util.Locale.ROOT));
+            appConfig.setRealtimeTransportKnown(RealtimeTransportMode.isKnown(rawTransport));
+            String realtimeUrl = optString(results, "realtime_url");
+            appConfig.setRealtimeUrl(RealtimeTransportMode.isValidRealtimeUrl(realtimeUrl)
+                    ? realtimeUrl.trim() : "");
+
             return appConfig;
 
         } else {
             return null;
         }
+    }
+
+    private static String optString(JsonObject object, String name) {
+        JsonElement element = object.get(name);
+        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
+            return null;
+        }
+        return element.getAsString();
+    }
+
+    /**
+     * Reads the one-time token of GET api/v2/mobile/realtime_token and realtime_room_token.
+     * <p>
+     * sdk-api answers {@code {"status":200,"results":{"token":..,"expires_at":..}}}
+     * (api/sdk/v2/realtime.go GetRealtimeToken / GetRealtimeRoomToken); results.token is read
+     * first, the other places are a tolerant fallback.
+     *
+     * @return the token, or null when none was found
+     */
+    static String parseRealtimeToken(JsonElement jsonElement) {
+        if (jsonElement == null || !jsonElement.isJsonObject()) {
+            return null;
+        }
+        JsonObject root = jsonElement.getAsJsonObject();
+        String[] keys = {"token", "realtime_token", "room_token"};
+        String[] containers = {"results", "data", null};
+        for (String container : containers) {
+            JsonObject scope = root;
+            if (container != null) {
+                JsonElement inner = root.get(container);
+                if (inner == null || !inner.isJsonObject()) {
+                    continue;
+                }
+                scope = inner.getAsJsonObject();
+            }
+            for (String key : keys) {
+                String token = optString(scope, key);
+                if (token != null && !token.trim().isEmpty()) {
+                    return token.trim();
+                }
+            }
+        }
+        return null;
     }
 
     static QiscusRealtimeStatus parseQiscusRealtimeStatus(JsonElement jsonElement) {

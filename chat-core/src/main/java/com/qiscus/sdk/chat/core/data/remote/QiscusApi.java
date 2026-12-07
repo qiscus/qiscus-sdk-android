@@ -1503,6 +1503,35 @@ public class QiscusApi {
                 .map(JsonElement::getAsJsonObject);
     }
 
+    /**
+     * One-time token for the Phoenix realtime gateway socket. Every connect and reconnect needs a
+     * NEW token, never cache the result. Emits an error when the response has no token.
+     */
+    public Observable<String> getRealtimeToken() {
+        return api.getRealtimeToken()
+                .map(QiscusApiParser::parseRealtimeToken)
+                .map(token -> {
+                    if (token == null) {
+                        throw new IllegalStateException("realtime_token response has no token");
+                    }
+                    return token;
+                });
+    }
+
+    /**
+     * Token that authorizes joining one room channel on the Phoenix realtime gateway.
+     */
+    public Observable<String> getRealtimeRoomToken(long roomId) {
+        return api.getRealtimeRoomToken(roomId)
+                .map(QiscusApiParser::parseRealtimeToken)
+                .map(token -> {
+                    if (token == null) {
+                        throw new IllegalStateException("realtime_room_token response has no token");
+                    }
+                    return token;
+                });
+    }
+
     public Observable<QiscusMQTT> getMQTT() {
         return api.getMQTT()
                 .map(QiscusApiParser::parseMQTT);
@@ -1765,6 +1794,14 @@ public class QiscusApi {
 
         @GET("api/v2/mobile/mqtt_config")
         Observable<JsonElement> getMQTT(
+        );
+
+        @GET("api/v2/mobile/realtime_token")
+        Observable<JsonElement> getRealtimeToken();
+
+        @GET("api/v2/mobile/realtime_room_token")
+        Observable<JsonElement> getRealtimeRoomToken(
+                @Query("room_id") long roomId
         );
 
     }
