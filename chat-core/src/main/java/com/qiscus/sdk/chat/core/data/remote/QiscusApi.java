@@ -61,6 +61,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -73,6 +74,7 @@ import okhttp3.Interceptor;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -113,46 +115,24 @@ public class QiscusApi {
         this.qiscusCore = qiscusCore;
 
         baseUrl = qiscusCore.getAppServer();
-
-        if (Build.VERSION.SDK_INT <= 19) {
-            ConnectionSpec spec = new ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
-                    .supportsTlsExtensions(true)
-                    .allEnabledTlsVersions()
-                    .allEnabledCipherSuites()
-                    .build();
-
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-                    .connectionSpecs(Collections.singletonList(spec))
-                    .build();
-
-        } else {
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-                    .build();
-        }
-
-        api = new Retrofit.Builder()
-                .baseUrl(baseUrl)
-                .client(httpClient)
-                .addConverterFactory(GsonConverterFactory.create())
-                .addCallAdapterFactory(RxJavaCallAdapterFactory.create())
-                .build()
-                .create(Api.class);
+        httpClient = buildHttpClient();
+        api = buildApi(baseUrl, httpClient);
     }
 
     public void reInitiateInstance() {
         baseUrl = qiscusCore.getAppServer();
+        httpClient = buildHttpClient();
+        api = buildApi(baseUrl, httpClient);
+    }
+
+    private OkHttpClient buildHttpClient() {
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .connectTimeout(60, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .addInterceptor(this::headersInterceptor)
+                .addInterceptor(
+                        makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
+                );
 
         if (Build.VERSION.SDK_INT <= 19) {
             ConnectionSpec spec = new ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
@@ -160,46 +140,23 @@ public class QiscusApi {
                     .allEnabledTlsVersions()
                     .allEnabledCipherSuites()
                     .build();
-
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                   // .addInterceptor(QiscusInterceptor::headersInterceptor)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-//                    .addInterceptor(
-//                            QiscusInterceptor.makeLoggingInterceptor(
-//                                    qiscusCore.getChatConfig().isEnableLog()
-//                            )
-//                    )
-
-
-                    .connectionSpecs(Collections.singletonList(spec))
-                    .build();
-
+            builder.connectionSpecs(Collections.singletonList(spec));
         } else {
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                   // .addInterceptor(QiscusInterceptor::headersInterceptor)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-//                    .addInterceptor(
-//                            QiscusInterceptor.makeLoggingInterceptor(
-//                                    qiscusCore.getChatConfig().isEnableLog()
-//                            )
-//                    )
-
-                    .build();
+            builder.connectionSpecs(Arrays.asList(
+                    ConnectionSpec.MODERN_TLS,
+                    ConnectionSpec.COMPATIBLE_TLS
+            )).protocols(Arrays.asList(
+                    Protocol.HTTP_2,
+                    Protocol.HTTP_1_1
+            ));
         }
+        return builder.build();
+    }
 
-        api = new Retrofit.Builder()
+    private Api buildApi(String baseUrl, OkHttpClient client) {
+        return new Retrofit.Builder()
                 .baseUrl(baseUrl)
-                .client(httpClient)
+                .client(client)
                 .addConverterFactory(GsonConverterFactory.create())
                 .addCallAdapterFactory(RxJavaCallAdapterFactory.create())
                 .build()
