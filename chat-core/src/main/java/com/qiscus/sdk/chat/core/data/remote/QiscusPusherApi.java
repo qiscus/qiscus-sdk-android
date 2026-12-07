@@ -30,6 +30,7 @@ import com.qiscus.sdk.chat.core.data.model.QChatRoom;
 import com.qiscus.sdk.chat.core.data.model.QMessage;
 import com.qiscus.sdk.chat.core.data.model.QParticipant;
 import com.qiscus.sdk.chat.core.data.model.QUser;
+import com.qiscus.sdk.chat.core.data.model.QiscusMQTT;
 import com.qiscus.sdk.chat.core.event.QMessageReceivedEvent;
 import com.qiscus.sdk.chat.core.event.QMessageUpdateEvent;
 import com.qiscus.sdk.chat.core.event.QiscusChatRoomEvent;
@@ -405,9 +406,7 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
                     })
                     .subscribeOn(Schedulers.io())
                     .subscribe(qiscusMQTT -> {
-                        qiscusCore.setUserNameMQTT(username);
-                        qiscusCore.setPasswordMQTT(password);
-
+                        cacheMqttCredentials(qiscusCore, qiscusMQTT);
                         connectWithAuth(qiscusMQTT.getUsernameMQTT(), qiscusMQTT.getPasswordMQTT());
                     }, throwable -> {
                         qiscusCore.getLogger().print("getMQTT failed... using result /config ... " + throwable.getMessage());
@@ -418,14 +417,35 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
         }
     }
 
+    /**
+     * Keeps the credentials returned by getMQTT() on the QiscusCore that owns this
+     * connection, so the next connect reuses them instead of fetching them again.
+     */
+    static void cacheMqttCredentials(QiscusCore qiscusCore, QiscusMQTT qiscusMQTT) {
+        qiscusCore.setUserNameMQTT(qiscusMQTT.getUsernameMQTT() == null ? "" : qiscusMQTT.getUsernameMQTT());
+        qiscusCore.setPasswordMQTT(qiscusMQTT.getPasswordMQTT() == null ? "" : qiscusMQTT.getPasswordMQTT());
+    }
+
+    /**
+     * Sets the MQTT username/password only when present: an app without broker auth (or a failed
+     * credential fetch) connects without them, as before broker auth existed.
+     */
+    static void applyCredentials(MqttConnectOptions options, String username, String password) {
+        if (username != null && !username.isEmpty()) {
+            options.setUserName(username);
+        }
+        if (password != null && !password.isEmpty()) {
+            options.setPassword(password.toCharArray());
+        }
+    }
+
     private void connectWithAuth(String username, String password) {
         if (qiscusCore.hasSetupUser() && !connecting && qiscusCore.getAndroidUtil().isNetworkAvailable()
                 && qiscusCore.getEnableRealtime() && qiscusCore.getStatusRealtimeEnableDisable()) {
             connecting = true;
             qAccount = qiscusCore.getQiscusAccount();
             MqttConnectOptions mqttConnectOptions = new MqttConnectOptions();
-            mqttConnectOptions.setPassword(password.toCharArray());
-            mqttConnectOptions.setUserName(username);
+            applyCredentials(mqttConnectOptions, username, password);
             mqttConnectOptions.setAutomaticReconnect(false);
             mqttConnectOptions.setCleanSession(false);
 
