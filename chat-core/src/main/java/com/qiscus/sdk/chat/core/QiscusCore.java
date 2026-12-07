@@ -709,7 +709,9 @@ public class QiscusCore {
      * @return true if already setup, false if not yet
      */
     public boolean hasSetupUser() {
-        return appServer != null && localDataManager.isLogged();
+        // setup assigns appServer before localDataManager; another thread can ask in between
+        LocalDataManager ldm = localDataManager;
+        return appServer != null && ldm != null && ldm.isLogged();
     }
 
     /**
@@ -1154,7 +1156,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager.setFcmToken(fcmToken);
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken(fcmToken);
+        }
     }
 
     /**
@@ -1171,7 +1176,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager.setFcmToken(token);
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken(token);
+        }
     }
 
     /**
@@ -1188,8 +1196,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager
-                .setFcmToken(token);
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken(token);
+        }
     }
 
 
@@ -1208,7 +1218,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager.setFcmToken("");
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken("");
+        }
     }
 
     private void configureFcmToken() {
