@@ -483,6 +483,9 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
     public void restartConnection() {
         if (isConnected()) {
             qiscusCore.getLogger().print(TAG, "Connected... " + "connectCompleteFromRestartConnection");
+            if (!qiscusCore.getEnableRealtime()) {
+                disconnect();
+            }
             return;
         }
 
