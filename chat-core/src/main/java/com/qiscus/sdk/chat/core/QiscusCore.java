@@ -50,6 +50,7 @@ import com.qiscus.sdk.chat.core.data.remote.QiscusDeleteCommentHandler;
 import com.qiscus.sdk.chat.core.data.remote.QiscusPusherApi;
 import com.qiscus.sdk.chat.core.data.remote.QiscusResendCommentHelper;
 import com.qiscus.sdk.chat.core.event.QiscusRefreshTokenEvent;
+import com.qiscus.sdk.chat.core.event.QiscusSyncEvent;
 import com.qiscus.sdk.chat.core.event.QiscusUserEvent;
 import com.qiscus.sdk.chat.core.mediator.QiscusMediator;
 import com.qiscus.sdk.chat.core.util.BuildVersionUtil;
@@ -564,6 +565,36 @@ public class QiscusCore {
         account.setTokenExpiresAt(newToken.getTokenExpiresAt());
         getLocalDataManager()
                 .saveAccountInfo(account);
+
+        // the realtime topics contain the token; listen on the new one, then catch up
+        getPusherApi().subsribeCommentAndNotification();
+
+        QiscusAndroidUtil.runOnBackgroundThread(() -> {
+            getQiscusResendCommentHelper().cancelAll();
+            getQiscusResendCommentHelper().tryResendPendingComment();
+        });
+
+        getApi().sync()
+                .doOnSubscribe(() -> {
+                    EventBus.getDefault().post((QiscusSyncEvent.STARTED));
+                    getLogger().print("Sync started...");
+                })
+                .doOnCompleted(() -> {
+                    EventBus.getDefault().post((QiscusSyncEvent.COMPLETED));
+                    getLogger().print("Sync completed...");
+                    if (getEnableSyncEvent()) {
+                        getApi().synchronizeEvent(getEventCache().getLastEventId())
+                                .subscribeOn(Schedulers.io())
+                                .subscribe(events -> {
+                                }, getErrorLogger()::print);
+                    }
+                })
+                .subscribeOn(Schedulers.io())
+                .subscribe(getPusherApi()::handleReceivedComment, throwable -> {
+                    getErrorLogger().print(throwable);
+                    EventBus.getDefault().post(QiscusSyncEvent.FAILED);
+                    getLogger().print("Sync failed...");
+                });
     }
 
     /**
@@ -572,6 +603,8 @@ public class QiscusCore {
 
     public void refreshToken(SetRefreshTokenListener listener) {
         if (hasSetupUser()) {
+            getPusherApi().unsubsribeCommentAndNotification();
+
             QAccount account = localDataManager.getAccountInfo();
             qiscusMediator.getApi().refreshToken(account.getId(), account.getRefreshToken())
                     .doOnNext(this::saveRefreshToken)

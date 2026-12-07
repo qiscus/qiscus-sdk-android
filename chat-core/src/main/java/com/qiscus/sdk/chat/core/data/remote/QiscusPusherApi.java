@@ -572,6 +572,8 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
 
         qiscusCore.getLogger().print(TAG, "Listening comment...");
         try {
+            // the token in the topic changes after a token refresh, so read the saved account
+            qAccount = qiscusCore.getQiscusAccount();
             mqttAndroidClient.subscribe(qAccount.getToken() + "/c", 2);
             mqttAndroidClient.subscribe(qAccount.getToken() + "/update", 2);
         } catch (MqttException e) {
@@ -601,6 +603,7 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
     private void listenNotification() {
         qiscusCore.getLogger().print(TAG, "Listening notification...");
         try {
+            qAccount = qiscusCore.getQiscusAccount();
             mqttAndroidClient.subscribe(qAccount.getToken() + "/n", 2);
         } catch (MqttException e) {
             try {
@@ -622,6 +625,35 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
             connect();
             scheduledListenNotification = qiscusCore.getAndroidUtil().runOnBackgroundThread(fallBackListenNotification, RETRY_PERIOD);
         }
+    }
+
+    /**
+     * Unsubscribes the comment, update and notification topics of the current token (called
+     * before the token is refreshed, as the topics contain the token).
+     */
+    public void unsubsribeCommentAndNotification() {
+        if (!qiscusCore.getEnableRealtime() || !qiscusCore.getStatusRealtimeEnableDisable()) {
+            return;
+        }
+
+        try {
+            mqttAndroidClient.unsubscribe(qAccount.getToken() + "/c");
+            mqttAndroidClient.unsubscribe(qAccount.getToken() + "/update");
+            mqttAndroidClient.unsubscribe(qAccount.getToken() + "/n");
+        } catch (MqttException | NullPointerException | IllegalArgumentException e) {
+            //Do nothing
+        }
+    }
+
+    /**
+     * Subscribes the comment, update and notification topics of the saved token.
+     */
+    public void subsribeCommentAndNotification() {
+        if (!isConnected()) {
+            return; // connectComplete subscribes them once connected
+        }
+        listenComment();
+        listenNotification();
     }
 
     @Deprecated
