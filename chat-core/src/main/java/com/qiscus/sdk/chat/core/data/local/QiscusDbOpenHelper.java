@@ -30,16 +30,52 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
 
 class QiscusDbOpenHelper extends SQLiteOpenHelper {
 
     private static final String TAG = "Qiscus";
-    private QiscusCore qiscusCore;
+    // one helper per database file (the name includes the app id), so every QiscusCore instance
+    // of the same app id shares one connection pool and one write lock
+    private static final Map<String, QiscusDbOpenHelper> INSTANCES = new HashMap<>();
 
-    public QiscusDbOpenHelper(QiscusCore qiscusCore, String localPrefKey) {
-        super(qiscusCore.getApps(), qiscusCore.getAppId() + "_" + localPrefKey + "+" + QiscusDb.DATABASE_NAME,
-                null, QiscusDb.DATABASE_VERSION);
-        this.qiscusCore = qiscusCore;
+    private final Context context;
+    private final Object lock = new Object();
+
+    static QiscusDbOpenHelper getInstance(QiscusCore qiscusCore, String localPrefKey) {
+        String databaseName = qiscusCore.getAppId() + "_" + localPrefKey + "+" + QiscusDb.DATABASE_NAME;
+        synchronized (INSTANCES) {
+            QiscusDbOpenHelper helper = INSTANCES.get(databaseName);
+            if (helper == null) {
+                helper = new QiscusDbOpenHelper(qiscusCore.getApps().getApplicationContext(), databaseName);
+                INSTANCES.put(databaseName, helper);
+            }
+            return helper;
+        }
+    }
+
+    private QiscusDbOpenHelper(Context context, String databaseName) {
+        super(context, databaseName, null, QiscusDb.DATABASE_VERSION);
+        this.context = context;
+    }
+
+    Object getLock() {
+        return lock;
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        // WAL must be enabled while configuring, not in onOpen (no transaction may be active then)
+        if (!db.isReadOnly()) {
+            try {
+                db.enableWriteAheadLogging();
+            } catch (RuntimeException e) {
+                Log.d(TAG, "Failed enable write ahead logging : " + e.getMessage());
+            }
+        }
     }
 
     @Override
@@ -61,11 +97,6 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
     public void onOpen(SQLiteDatabase db) {
         super.onOpen(db);
         Log.d(TAG, "Opening database.. ");
-        try {
-            db.enableWriteAheadLogging();
-        } catch (RuntimeException e) {
-            // do nothing
-        }
     }
 
     @Override
@@ -102,7 +133,7 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
         }
 
         Log.d(TAG, "SQL Script found...");
-        AssetManager assets = qiscusCore.getApps().getAssets();
+        AssetManager assets = context.getAssets();
         BufferedReader reader = null;
 
         try {
@@ -132,7 +163,13 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
                 statement.append(line);
                 statement.append(System.getProperty("line.separator"));
                 if (line.endsWith(";")) {
-                    db.execSQL(statement.toString());
+                    String sql = statement.toString().trim();
+                    // the journal mode is owned by onConfigure (WAL); a migration must not change it
+                    if (!sql.toUpperCase(Locale.US).contains("PRAGMA JOURNAL_MODE")) {
+                        db.execSQL(sql);
+                    } else {
+                        Log.d(TAG, "Skipping journal mode change: " + sql);
+                    }
                     statement = new StringBuilder();
                 }
             }
