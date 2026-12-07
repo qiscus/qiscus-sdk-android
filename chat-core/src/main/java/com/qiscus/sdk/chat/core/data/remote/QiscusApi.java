@@ -337,8 +337,42 @@ public class QiscusApi {
         }
     }
 
+    // debug logging only: the response line names the url and its body follows on the same
+    // thread (one call is logged on its own thread), so the flag is per thread
+    private static final ThreadLocal<Boolean> redactNextBody = new ThreadLocal<>();
+    static final String REALTIME_TOKEN_REDACTED = "<realtime token response redacted>";
+
+    static boolean isRealtimeTokenLine(String responseLine) {
+        return responseLine.contains("/realtime_token") || responseLine.contains("/realtime_room_token");
+    }
+
+    /**
+     * Returns what may be logged for one HttpLoggingInterceptor line: the body of a realtime
+     * socket/room token response is replaced, so those one-time tokens never reach logcat.
+     */
+    static String redactLogLine(String message) {
+        if (message.startsWith("-->")) {
+            redactNextBody.remove();
+        } else if (message.startsWith("<--")) {
+            if (isRealtimeTokenLine(message)) {
+                redactNextBody.set(Boolean.TRUE);
+            } else {
+                redactNextBody.remove();
+            }
+        } else if (message.startsWith("{") || message.startsWith("[")) {
+            if (Boolean.TRUE.equals(redactNextBody.get())) {
+                redactNextBody.remove();
+                return REALTIME_TOKEN_REDACTED;
+            }
+        }
+        return message;
+    }
+
     private HttpLoggingInterceptor makeLoggingInterceptor(boolean isDebug) {
-        HttpLoggingInterceptor logging = new HttpLoggingInterceptor();
+        HttpLoggingInterceptor logging = new HttpLoggingInterceptor(
+                message -> HttpLoggingInterceptor.Logger.DEFAULT.log(redactLogLine(message)));
+        // the user token is a credential too: never print it in the debug log
+        logging.redactHeader("QISCUS-SDK-TOKEN");
         logging.setLevel(isDebug ? HttpLoggingInterceptor.Level.BODY : HttpLoggingInterceptor.Level.NONE);
         return logging;
     }
