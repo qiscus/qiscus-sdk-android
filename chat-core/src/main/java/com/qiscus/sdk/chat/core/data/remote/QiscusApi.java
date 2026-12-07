@@ -370,14 +370,14 @@ public class QiscusApi {
 
     @Deprecated
     public Observable<QAccount> loginOrRegister(String email, String password, String username, String avatarUrl) {
-        if (qiscusCore.hasSetupUser()){
-            qiscusCore.clearData();
-        }
         return loginOrRegister(email, password, username, avatarUrl, null);
     }
 
     @Deprecated
     public Observable<QAccount> loginOrRegister(String email, String password, String username, String avatarUrl, JSONObject extras) {
+        if (qiscusCore.hasSetupUser()){
+            qiscusCore.clearData();
+        }
         return api.loginOrRegister(QiscusHashMapUtil.loginOrRegister(
                 email, password, username, avatarUrl, extras == null ? null : extras.toString()
         ))
