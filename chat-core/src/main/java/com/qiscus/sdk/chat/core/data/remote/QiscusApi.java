@@ -1106,6 +1106,7 @@ public class QiscusApi {
                     actor.setId(account.getId());
                     actor.setName(account.getName());
                     actor.setAvatarUrl(account.getAvatarUrl());
+                    actor.setExtras(account.getExtras());
 
                     List<QiscusDeleteCommentHandler.DeletedCommentsData.DeletedComment> deletedComments = new ArrayList<>();
                     for (QMessage comment : comments) {
@@ -1138,6 +1139,7 @@ public class QiscusApi {
                     actor.setId(account.getId());
                     actor.setName(account.getName());
                     actor.setAvatarUrl(account.getAvatarUrl());
+                    actor.setExtras(account.getExtras());
 
                     List<QiscusDeleteCommentHandler.DeletedCommentsData.DeletedComment> deletedComments = new ArrayList<>();
                     for (QMessage comment : comments) {
