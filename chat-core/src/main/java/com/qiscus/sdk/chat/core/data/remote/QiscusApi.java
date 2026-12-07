@@ -26,6 +26,7 @@ import android.os.Build;
 import android.provider.Settings;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.util.Pair;
 
 import com.google.gson.JsonElement;
@@ -725,34 +726,15 @@ public class QiscusApi {
     }
 
     public Observable<QMessage> sendFileMessage(QMessage message, File file, ProgressListener progressUploadListener) {
-        return Observable.create(subscriber -> {
-            long fileLength = file.length();
-
-            RequestBody requestBody = new MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", file.getName(),
-                            new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
-                                int progress = (int) (totalBytes * 100 / fileLength);
-                                progressUploadListener.onProgress(progress);
-                            }))
-                    .build();
-
-            Request request = new Request.Builder()
-                    .url(baseUrl + "api/v2/mobile/upload")
-                    .post(requestBody).build();
-
+        return withRetry("UploadFile", Observable.<QMessage>create(subscriber -> {
             try {
-                Response response = httpClient.newCall(request).execute();
-                JSONObject responseJ = new JSONObject(response.body().string());
-                String result = responseJ.getJSONObject("results").getJSONObject("file").getString("url");
+                String result = executeUpload(file, progressUploadListener);
+
                 message.updateAttachmentUrl(Uri.parse(result).toString());
                 qiscusCore.getDataStore().addOrUpdate(message);
 
                 sendMessage(message)
                         .doOnSubscribe(() -> qiscusCore.getDataStore().addOrUpdate(message))
-                        .doOnError(throwable -> {
-                            subscriber.onError(throwable);
-                        })
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(commentSend -> {
@@ -760,17 +742,93 @@ public class QiscusApi {
                             subscriber.onCompleted();
                         }, throwable -> {
                             qiscusCore.getErrorLogger().print(throwable);
-                            throwable.printStackTrace();
                             subscriber.onError(throwable);
                         });
-
-
-            } catch (IOException | JSONException e) {
+            } catch (Exception e) {
                 qiscusCore.getErrorLogger().print("UploadFile", e);
                 subscriber.onError(e);
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), null);
+    }
 
+    /**
+     * Uploads the file and returns its url. A non 2xx answer becomes an exception whose message
+     * starts with "TOKEN_EXPIRED: " (403, or 422 "Token is expired") or "HTTP &lt;code&gt;: ".
+     */
+    private String executeUpload(File file, ProgressListener progressListener) throws Exception {
+        long fileLength = file.length();
+
+        RequestBody requestBody = new MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", file.getName(),
+                        new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
+                            int progress = (int) (totalBytes * 100 / fileLength);
+                            progressListener.onProgress(progress);
+                        }))
+                .build();
+
+        Request request = new Request.Builder()
+                .url(baseUrl + "api/v2/mobile/upload")
+                .post(requestBody)
+                .build();
+
+        try (Response response = httpClient.newCall(request).execute()) {
+            String bodyString = response.body() != null ? response.body().string() : "";
+
+            if (!response.isSuccessful()) {
+                int code = response.code();
+                String errorMessage = bodyString;
+                try {
+                    JSONObject errorJson = new JSONObject(bodyString);
+                    if (errorJson.has("error")) {
+                        JSONObject errorObj = errorJson.getJSONObject("error");
+                        if (errorObj.has("message")) {
+                            errorMessage = errorObj.getString("message");
+                        } else if (errorObj.has("errors")) {
+                            errorMessage = errorObj.getString("errors");
+                        } else if (errorObj.has("detailed_messages")) {
+                            errorMessage = errorObj.getJSONArray("detailed_messages").optString(0);
+                        }
+                    }
+                } catch (JSONException ignored) {
+                    // the error body is not JSON
+                }
+
+                Exception exception;
+                if ((code == 422 && errorMessage.contains("Token is expired")) || code == 403) {
+                    exception = new Exception("TOKEN_EXPIRED: " + errorMessage);
+                } else {
+                    exception = new Exception("HTTP " + code + ": " + errorMessage);
+                }
+                throw exception;
+            }
+
+            return new JSONObject(bodyString)
+                    .getJSONObject("results")
+                    .getJSONObject("file")
+                    .getString("url");
+        }
+    }
+
+    /**
+     * Retries the source up to 2 more times (3 tries in total), waiting 1 s then 2 s.
+     */
+    private <T> Observable<T> withRetry(String tag, Observable<T> source, @Nullable Runnable onRetry) {
+        return source.retryWhen(errors -> errors
+                .zipWith(Observable.range(1, 3), (error, retryCount) -> new Pair<>(error, retryCount))
+                .flatMap(pair -> {
+                    Throwable throwable = pair.first;
+                    int retryCount = pair.second;
+                    if (retryCount < 3) {
+                        qiscusCore.getErrorLogger().print(tag,
+                                "Retry " + retryCount + " after " + retryCount + " s: " + throwable.getMessage());
+                        if (onRetry != null) {
+                            onRetry.run();
+                        }
+                        return Observable.timer(retryCount, TimeUnit.SECONDS);
+                    }
+                    return Observable.error(throwable);
+                }));
     }
 
     @Deprecated
@@ -814,116 +872,82 @@ public class QiscusApi {
 
     @Deprecated
     public Observable<Uri> uploadFile(File file, ProgressListener progressListener) {
-        return Observable.create(subscriber -> {
-            long fileLength = file.length();
-
-            RequestBody requestBody = new MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", file.getName(),
-                            new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
-                                int progress = (int) (totalBytes * 100 / fileLength);
-                                progressListener.onProgress(progress);
-                            }))
-                    .build();
-
-            Request request = new Request.Builder()
-                    .url(baseUrl + "api/v2/mobile/upload")
-                    .post(requestBody).build();
-
+        return withRetry("UploadFile", Observable.<Uri>create(subscriber -> {
             try {
-                Response response = httpClient.newCall(request).execute();
-                JSONObject responseJ = new JSONObject(response.body().string());
-                String result = responseJ.getJSONObject("results").getJSONObject("file").getString("url");
-
+                String result = executeUpload(file, progressListener);
                 subscriber.onNext(Uri.parse(result));
                 subscriber.onCompleted();
-            } catch (IOException | JSONException e) {
+            } catch (Exception e) {
                 qiscusCore.getErrorLogger().print("UploadFile", e);
                 subscriber.onError(e);
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), null);
     }
 
     public Observable<Uri> upload(File file, ProgressListener progressListener) {
-        return Observable.create(subscriber -> {
-            long fileLength = file.length();
-
-            RequestBody requestBody = new MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", file.getName(),
-                            new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
-                                int progress = (int) (totalBytes * 100 / fileLength);
-                                progressListener.onProgress(progress);
-                            }))
-                    .build();
-
-            Request request = new Request.Builder()
-                    .url(baseUrl + "api/v2/mobile/upload")
-                    .post(requestBody).build();
-
+        return withRetry("UploadFile", Observable.<Uri>create(subscriber -> {
             try {
-                Response response = httpClient.newCall(request).execute();
-                JSONObject responseJ = new JSONObject(response.body().string());
-                String result = responseJ.getJSONObject("results").getJSONObject("file").getString("url");
-
+                String result = executeUpload(file, progressListener);
                 subscriber.onNext(Uri.parse(result));
                 subscriber.onCompleted();
-            } catch (IOException | JSONException e) {
+            } catch (Exception e) {
                 qiscusCore.getErrorLogger().print("UploadFile", e);
                 subscriber.onError(e);
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), null);
     }
 
     public Observable<File> downloadFile(String url, String fileName, ProgressListener progressListener) {
-        return Observable.create(subscriber -> {
+        return withRetry("DownloadFile", Observable.<File>create(subscriber -> {
             InputStream inputStream = null;
             FileOutputStream fos = null;
+            Response response = null;
             try {
                 Request request = new Request.Builder().url(url).build();
+                response = httpClient.newCall(request).execute();
 
-                Response response = httpClient.newCall(request).execute();
+                if (!response.isSuccessful()) {
+                    String errorBody = response.body() != null ? response.body().string() : "No response body";
+                    throw new IOException("HTTP Error " + response.code() + ": " + errorBody);
+                }
 
+                ResponseBody responseBody = response.body();
+                if (responseBody == null) {
+                    throw new IOException("Empty response body");
+                }
+
+                long fileLength = responseBody.contentLength();
                 File output = new File(QiscusFileUtil.generateFilePath(fileName));
                 fos = new FileOutputStream(output.getPath());
-                if (!response.isSuccessful()) {
-                    throw new IOException();
-                } else {
-                    ResponseBody responseBody = response.body();
-                    long fileLength = responseBody.contentLength();
 
-                    inputStream = responseBody.byteStream();
-                    byte[] buffer = new byte[4096];
-                    long total = 0;
-                    int count;
-                    while ((count = inputStream.read(buffer)) != -1) {
-                        total += count;
-                        long totalCurrent = total;
-                        if (fileLength > 0) {
-                            progressListener.onProgress((totalCurrent * 100 / fileLength));
-                        }
-                        fos.write(buffer, 0, count);
+                inputStream = responseBody.byteStream();
+                byte[] buffer = new byte[4096];
+                long total = 0;
+                int count;
+                while ((count = inputStream.read(buffer)) != -1) {
+                    total += count;
+                    if (fileLength > 0) {
+                        progressListener.onProgress((total * 100) / fileLength);
                     }
-                    fos.flush();
-
-                    subscriber.onNext(output);
-                    subscriber.onCompleted();
+                    fos.write(buffer, 0, count);
                 }
+                fos.flush();
+
+                subscriber.onNext(output);
+                subscriber.onCompleted();
             } catch (Exception e) {
-                throw OnErrorThrowable.from(OnErrorThrowable.addValueAsLastCause(e, url));
+                qiscusCore.getErrorLogger().print("DownloadFile", e);
+                subscriber.onError(OnErrorThrowable.addValueAsLastCause(e, url));
             } finally {
                 try {
-                    if (fos != null) {
-                        fos.close();
-                    }
-                    if (inputStream != null) {
-                        inputStream.close();
-                    }
+                    if (fos != null) fos.close();
+                    if (inputStream != null) inputStream.close();
+                    if (response != null) response.close();
                 } catch (IOException ignored) {
                     //Do nothing
                 }
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), () -> progressListener.onProgress(0));
     }
 
     public Observable<QChatRoom> updateChatRoom(long roomId, String name, String avatarURL, JSONObject extras) {

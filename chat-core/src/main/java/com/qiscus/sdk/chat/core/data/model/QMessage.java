@@ -418,10 +418,11 @@ public class QMessage implements Parcelable {
     public void updateAttachmentUrl(String url) {
         setText(String.format("[file] %s [/file]", url));
         try {
-            JSONObject json = new JSONObject(getPayload());
+            String payload = getPayload();
+            JSONObject json = payload == null || payload.isEmpty() ? new JSONObject() : new JSONObject(payload);
             json.put("url", url);
             setPayload(json.toString());
-        } catch (Exception e) {
+        } catch (JSONException e) {
             e.printStackTrace();
         }
     }
