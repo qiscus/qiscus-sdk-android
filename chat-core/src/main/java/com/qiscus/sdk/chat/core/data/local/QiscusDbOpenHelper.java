@@ -118,6 +118,13 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
          */
         try {
             for (int i = oldVersion; i < newVersion; i++) {
+                if (i == 19) {
+                    // 19 -> 20: comments.user_extras. Idempotent (the column may already exist,
+                    // see ensureCommentUserExtrasColumn), so it can never fail on a duplicate
+                    // column and roll back the steps after it
+                    ensureCommentUserExtrasColumn(db);
+                    continue;
+                }
                 String migrationName = String.format("qiscus.db_from_%d_to_%d.sql", i, (i + 1));
                 Log.d(TAG, "Looking for migration file : " + migrationName);
                 readAndExecSQL(db, migrationName);
@@ -129,8 +136,10 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
     }
 
     /**
-     * onUpgrade swallows a failed migration script, which leaves the database on the new version
-     * without the column; add it here so comment reads and writes keep working.
+     * Adds comments.user_extras (database version 20) when it is missing; does nothing when it is
+     * there. Run by the 19 -> 20 upgrade step and on every open: onUpgrade catches a failing step,
+     * and the failed nested transaction then rolls the whole upgrade back (version included), so
+     * without this the comment reads and writes of that run would miss the column.
      */
     private void ensureCommentUserExtrasColumn(SQLiteDatabase db) {
         if (db.isReadOnly()) {

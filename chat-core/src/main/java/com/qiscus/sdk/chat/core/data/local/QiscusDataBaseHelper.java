@@ -21,6 +21,7 @@ import android.database.Cursor;
 import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteDiskIOException;
+import android.database.sqlite.SQLiteException;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
@@ -49,6 +50,9 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
     private final QiscusDbOpenHelper dbHelper;
     // one lock per database file, shared by every helper that opens the same file
     private final Object dbLock;
+    // while the database is not open, isDatabaseReady() tries to open it again at most this often
+    static final long REOPEN_INTERVAL_MS = 30_000L;
+    private volatile long lastReopenAttemptMs;
 
     public QiscusDataBaseHelper(QiscusCore qiscusCore, String localPrefKey) {
         this.qiscusCore = qiscusCore;
@@ -62,6 +66,8 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
                 sqLiteWriteDatabase = dbHelper.getWritableDatabase();
             }
         } catch (SQLiteDiskIOException e) {
+            qiscusCore.getErrorLogger().print("QiscusDB", e);
+            lastReopenAttemptMs = System.currentTimeMillis();
             handleDiskIOException(qiscusCore.getApps(), e);
         }
     }
@@ -79,8 +85,39 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
         }
     }
 
+    /**
+     * @return true when the database is open. When it is not (it failed to open), it is opened
+     * again here, at most once per {@link #REOPEN_INTERVAL_MS}, so a temporary failure (full
+     * storage, I/O error) does not turn every read and write into a no-op until the process dies.
+     */
     private boolean isDatabaseReady() {
-        return sqLiteReadDatabase != null && sqLiteWriteDatabase != null;
+        if (sqLiteReadDatabase != null && sqLiteWriteDatabase != null) {
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (!shouldRetryOpen(now, lastReopenAttemptMs)) {
+            return false;
+        }
+        synchronized (dbLock) {
+            if (sqLiteReadDatabase != null && sqLiteWriteDatabase != null) {
+                return true;
+            }
+            if (!shouldRetryOpen(now, lastReopenAttemptMs)) {
+                return false;
+            }
+            lastReopenAttemptMs = now;
+            try {
+                sqLiteReadDatabase = dbHelper.getReadableDatabase();
+                sqLiteWriteDatabase = dbHelper.getWritableDatabase();
+            } catch (SQLiteException e) {
+                qiscusCore.getErrorLogger().print("QiscusDB", e);
+            }
+            return sqLiteReadDatabase != null && sqLiteWriteDatabase != null;
+        }
+    }
+
+    static boolean shouldRetryOpen(long now, long lastAttemptMs) {
+        return now - lastAttemptMs >= REOPEN_INTERVAL_MS;
     }
 
     private void handleDiskIOException(Context context, SQLiteDiskIOException e) {
