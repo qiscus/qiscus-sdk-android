@@ -54,7 +54,7 @@ Second, you need to add SDK dependencies inside your app .gradle. Then, you need
 ```ls
 dependencies { 
        ... 
-       implementation 'com.qiscus.sdk:chat-core:3.0.0-beta.34'
+       implementation 'com.qiscus.sdk:chat-core:3.0.0-beta.35'
 }
 ```
 
@@ -406,6 +406,14 @@ public class MyActivity extends AppCompatActivity {
     }
 }
 ```
+
+## Realtime Transport (MQTT / Phoenix)
+
+Realtime events arrive over MQTT by default. An app can be switched on the server side to the
+Phoenix realtime gateway (`both` or `phoenix`); the SDK reads the choice from `/config`
+(`realtime_transport`, `realtime_url`) for each `QiscusCore` instance, so nothing has to be
+configured in the app. See [docs/realtime-transport.md](docs/realtime-transport.md) for the rules
+(fallback to MQTT, reconnects, what is not available on Phoenix).
 
 ## Using Proguard
 

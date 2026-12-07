@@ -26,10 +26,12 @@ import android.os.Build;
 import android.provider.Settings;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.util.Pair;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.qiscus.sdk.chat.core.BuildConfig;
 import com.qiscus.sdk.chat.core.QiscusCore;
 import com.qiscus.sdk.chat.core.data.model.QAccount;
@@ -60,7 +62,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -73,6 +78,7 @@ import okhttp3.Interceptor;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -81,6 +87,7 @@ import okhttp3.logging.HttpLoggingInterceptor;
 import okio.BufferedSink;
 import okio.Okio;
 import okio.Source;
+import retrofit2.HttpException;
 import retrofit2.Retrofit;
 import retrofit2.adapter.rxjava.RxJavaCallAdapterFactory;
 import retrofit2.converter.gson.GsonConverterFactory;
@@ -104,6 +111,9 @@ import rx.schedulers.Schedulers;
  * GitHub     : https://github.com/zetbaitsu
  */
 public class QiscusApi {
+    private static final int RTO_MAX_TRIES = 3;
+    private static final int RTO_INITIAL_DELAY_MS = 500;
+
     private OkHttpClient httpClient;
     private Api api;
     private String baseUrl;
@@ -113,46 +123,35 @@ public class QiscusApi {
         this.qiscusCore = qiscusCore;
 
         baseUrl = qiscusCore.getAppServer();
-
-        if (Build.VERSION.SDK_INT <= 19) {
-            ConnectionSpec spec = new ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
-                    .supportsTlsExtensions(true)
-                    .allEnabledTlsVersions()
-                    .allEnabledCipherSuites()
-                    .build();
-
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-                    .connectionSpecs(Collections.singletonList(spec))
-                    .build();
-
-        } else {
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-                    .build();
-        }
-
-        api = new Retrofit.Builder()
-                .baseUrl(baseUrl)
-                .client(httpClient)
-                .addConverterFactory(GsonConverterFactory.create())
-                .addCallAdapterFactory(RxJavaCallAdapterFactory.create())
-                .build()
-                .create(Api.class);
+        httpClient = buildHttpClient();
+        api = buildApi(baseUrl, httpClient);
     }
 
     public void reInitiateInstance() {
-        baseUrl = qiscusCore.getAppServer();
+        String newBaseUrl = qiscusCore.getAppServer();
+        OkHttpClient newHttpClient = buildHttpClient();
+        Api newApi;
+        try {
+            newApi = buildApi(newBaseUrl, newHttpClient);
+        } catch (IllegalArgumentException e) {
+            // keep the previous client: a malformed base url must not crash the /config callback
+            qiscusCore.getErrorLogger().print(e);
+            return;
+        }
+        baseUrl = newBaseUrl;
+        httpClient = newHttpClient;
+        api = newApi;
+    }
+
+    private OkHttpClient buildHttpClient() {
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .connectTimeout(60, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .addInterceptor(this::headersInterceptor)
+                .addInterceptor(this::rtoInterceptor)
+                .addInterceptor(
+                        makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
+                );
 
         if (Build.VERSION.SDK_INT <= 19) {
             ConnectionSpec spec = new ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
@@ -160,46 +159,23 @@ public class QiscusApi {
                     .allEnabledTlsVersions()
                     .allEnabledCipherSuites()
                     .build();
-
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                   // .addInterceptor(QiscusInterceptor::headersInterceptor)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-//                    .addInterceptor(
-//                            QiscusInterceptor.makeLoggingInterceptor(
-//                                    qiscusCore.getChatConfig().isEnableLog()
-//                            )
-//                    )
-
-
-                    .connectionSpecs(Collections.singletonList(spec))
-                    .build();
-
+            builder.connectionSpecs(Collections.singletonList(spec));
         } else {
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                   // .addInterceptor(QiscusInterceptor::headersInterceptor)
-                    .addInterceptor(this::headersInterceptor)
-                    .addInterceptor(
-                            makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
-                    )
-//                    .addInterceptor(
-//                            QiscusInterceptor.makeLoggingInterceptor(
-//                                    qiscusCore.getChatConfig().isEnableLog()
-//                            )
-//                    )
-
-                    .build();
+            builder.connectionSpecs(Arrays.asList(
+                    ConnectionSpec.MODERN_TLS,
+                    ConnectionSpec.COMPATIBLE_TLS
+            )).protocols(Arrays.asList(
+                    Protocol.HTTP_2,
+                    Protocol.HTTP_1_1
+            ));
         }
+        return builder.build();
+    }
 
-        api = new Retrofit.Builder()
+    private Api buildApi(String baseUrl, OkHttpClient client) {
+        return new Retrofit.Builder()
                 .baseUrl(baseUrl)
-                .client(httpClient)
+                .client(client)
                 .addConverterFactory(GsonConverterFactory.create())
                 .addCallAdapterFactory(RxJavaCallAdapterFactory.create())
                 .build()
@@ -210,19 +186,57 @@ public class QiscusApi {
         return refreshToken(chain, createNewBuilder(chain));
     }
 
+    /**
+     * Retries a request that could not connect, or a GET that timed out, up to
+     * {@link #RTO_MAX_TRIES} tries in total with exponential backoff (500 ms, 1 s). Any other
+     * failure is thrown straight away. A non-GET request that timed out may already have reached
+     * the server (post comment, create room), so it is not sent again.
+     */
+    private Response rtoInterceptor(Interceptor.Chain chain) throws IOException {
+        // headersInterceptor ran before this one: the request already carries the headers
+        Request request = chain.request();
+        String requestKey = request.method() + "_" + request.url().encodedPath();
+        int tryCount = 0;
+        while (true) {
+            try {
+                return chain.proceed(request);
+            } catch (SocketTimeoutException | ConnectException e) {
+                if (e instanceof SocketTimeoutException && !"GET".equals(request.method())) {
+                    throw e;
+                }
+                tryCount++;
+                qiscusCore.getLogger().print("RTOCheck", "Request failed: " + requestKey
+                        + " | try " + tryCount + "/" + RTO_MAX_TRIES
+                        + " | error: " + e.getClass().getSimpleName());
+
+                if (tryCount >= RTO_MAX_TRIES) {
+                    throw new IOException("Request failed after " + tryCount + " retries", e);
+                }
+
+                long backoffDelay = (long) Math.pow(2, tryCount - 1) * RTO_INITIAL_DELAY_MS;
+                try {
+                    Thread.sleep(backoffDelay);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Retry interrupted", ex);
+                }
+            }
+        }
+    }
+
     private Request.Builder createNewBuilder(Interceptor.Chain chain) {
 
         Request.Builder builder = chain.request().newBuilder();
         JSONObject jsonCustomHeader = qiscusCore.getCustomHeader();
 
-        builder.addHeader("QISCUS-SDK-APP-ID", qiscusCore.getAppId());
-        builder.addHeader("QISCUS-SDK-TOKEN", qiscusCore.hasSetupUser() ? qiscusCore.getToken() : "");
-        builder.addHeader("QISCUS-SDK-USER-EMAIL", qiscusCore.hasSetupUser() ? qiscusCore.getQiscusAccount().getId() : "");
-        builder.addHeader("QISCUS-SDK-VERSION", "ANDROID_" + BuildConfig.CHAT_CORE_VERSION_STRING);
-        builder.addHeader("QISCUS-SDK-PLATFORM", "ANDROID");
-        builder.addHeader("QISCUS-SDK-DEVICE-BRAND", Build.MANUFACTURER);
-        builder.addHeader("QISCUS-SDK-DEVICE-MODEL", Build.MODEL);
-        builder.addHeader("QISCUS-SDK-DEVICE-OS-VERSION", BuildVersionUtil.OS_VERSION_NAME);
+        builder.header("QISCUS-SDK-APP-ID", qiscusCore.getAppId());
+        builder.header("QISCUS-SDK-TOKEN", qiscusCore.hasSetupUser() ? qiscusCore.getToken() : "");
+        builder.header("QISCUS-SDK-USER-EMAIL", qiscusCore.hasSetupUser() ? qiscusCore.getQiscusAccount().getId() : "");
+        builder.header("QISCUS-SDK-VERSION", "ANDROID_" + BuildConfig.CHAT_CORE_VERSION_STRING);
+        builder.header("QISCUS-SDK-PLATFORM", "ANDROID");
+        builder.header("QISCUS-SDK-DEVICE-BRAND", Build.MANUFACTURER);
+        builder.header("QISCUS-SDK-DEVICE-MODEL", Build.MODEL);
+        builder.header("QISCUS-SDK-DEVICE-OS-VERSION", BuildVersionUtil.OS_VERSION_NAME);
 
         if (jsonCustomHeader != null) {
             Iterator<String> keys = jsonCustomHeader.keys();
@@ -271,30 +285,125 @@ public class QiscusApi {
         JSONObject jsonObject = jsonResponse.getJSONObject("error");
 
         autoRefreshToken(code, jsonObject);
-        sendEvent(code, jsonObject);
     }
 
+    /**
+     * An expired token is refreshed when auto refresh is on; the app only hears about it when the
+     * refresh succeeds (200) or when it has to log in again (401). Any other unauthorized answer
+     * is forwarded to the app as is.
+     */
     private void autoRefreshToken(int code, JSONObject jsonObject) throws JSONException {
         if (qiscusCore.isAutoRefreshToken()
                 && code == EXPIRED_TOKEN
                 && jsonObject.getString("message").equals(TOKEN_EXPIRED_MESSAGE)
         ) {
-            qiscusCore.refreshToken(null);
+            qiscusCore.refreshToken(new QiscusCore.SetRefreshTokenListener() {
+                @Override
+                public void onSuccess(QiscusRefreshToken refreshToken) {
+                    EventBus.getDefault().post(new QiscusRefreshTokenEvent(200, "Success"));
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    // not called: the failure listener below gets it
+                }
+            }, (throwable, refreshTokenReplaced) -> {
+                // runs once no other refresh of this core is in flight, so a "refresh token
+                // invalid" answer caused by a parallel refresh that rotated the token is seen as
+                // replaced (stale), not as "log in again"
+                if (!(throwable instanceof HttpException)) {
+                    qiscusCore.getErrorLogger().print("RefreshToken", throwable);
+                }
+                QiscusRefreshTokenEvent event = refreshFailureEvent(throwable, !refreshTokenReplaced);
+                if (event != null) {
+                    EventBus.getDefault().post(event);
+                }
+            });
+        } else {
+            sendEvent(code, jsonObject);
         }
     }
 
-    private void sendEvent(int code, JSONObject jsonObject)  throws JSONException {
-        if (jsonObject.getString("message").contains(UNAUTHORIZED_MESSAGE)) {
-            EventBus.getDefault().post(
-                    new QiscusRefreshTokenEvent(
-                            code, jsonObject.getString("message")
-                    )
-            );
+    /**
+     * Event for a failed automatic refresh of an expired token, or null when the app must not be
+     * told (a parallel refresh already replaced the refresh token, so this answer is stale).
+     * <ul>
+     * <li>401 "refresh token invalid" with the refresh token unchanged: 401 "Unauthorized"
+     * ({@link QiscusRefreshTokenEvent#isUnauthorized()}), the user must log in again.</li>
+     * <li>any other HTTP error: "Unauthorized" with the answer's status (401 for a JSON body).</li>
+     * <li>no HTTP answer (network): 403 "Unauthorized. Token is expired"
+     * ({@link QiscusRefreshTokenEvent#isTokenExpired()}), as before auto refresh.</li>
+     * </ul>
+     */
+    @Nullable
+    static QiscusRefreshTokenEvent refreshFailureEvent(Throwable throwable, boolean refreshTokenUnchanged) {
+        if (!(throwable instanceof HttpException)) {
+            return new QiscusRefreshTokenEvent(EXPIRED_TOKEN, TOKEN_EXPIRED_MESSAGE);
         }
+        HttpException httpEx = (HttpException) throwable;
+        try {
+            retrofit2.Response<?> response = httpEx.response();
+            if (response != null && response.errorBody() != null) {
+                // Gson, not org.json: same parsing on the JVM unit tests
+                JsonObject jsonObject = JsonParser.parseString(response.errorBody().string()).getAsJsonObject();
+                String message = jsonObject.getAsJsonObject("error").get("message").getAsString();
+                int status = jsonObject.get("status").getAsInt();
+                if (status == UNAUTHORIZED && "refresh token invalid".equals(message)) {
+                    return refreshTokenUnchanged
+                            ? new QiscusRefreshTokenEvent(UNAUTHORIZED, UNAUTHORIZED_MESSAGE) : null;
+                }
+                // need to relogin
+                return new QiscusRefreshTokenEvent(UNAUTHORIZED, UNAUTHORIZED_MESSAGE);
+            }
+            return new QiscusRefreshTokenEvent(httpEx.code(), UNAUTHORIZED_MESSAGE);
+        } catch (Exception e) {
+            return new QiscusRefreshTokenEvent(EXPIRED_TOKEN, UNAUTHORIZED_MESSAGE);
+        }
+    }
+
+    private void sendEvent(int code, JSONObject jsonObject) throws JSONException {
+        String message = jsonObject.getString("message");
+        if (message.contains(UNAUTHORIZED_MESSAGE) || message.contains(TOKEN_EXPIRED_MESSAGE)) {
+            EventBus.getDefault().post(new QiscusRefreshTokenEvent(code, message));
+        }
+    }
+
+    // debug logging only: the response line names the url and its body follows on the same
+    // thread (one call is logged on its own thread), so the flag is per thread
+    private static final ThreadLocal<Boolean> redactNextBody = new ThreadLocal<>();
+    static final String REALTIME_TOKEN_REDACTED = "<realtime token response redacted>";
+
+    static boolean isRealtimeTokenLine(String responseLine) {
+        return responseLine.contains("/realtime_token") || responseLine.contains("/realtime_room_token");
+    }
+
+    /**
+     * Returns what may be logged for one HttpLoggingInterceptor line: the body of a realtime
+     * socket/room token response is replaced, so those one-time tokens never reach logcat.
+     */
+    static String redactLogLine(String message) {
+        if (message.startsWith("-->")) {
+            redactNextBody.remove();
+        } else if (message.startsWith("<--")) {
+            if (isRealtimeTokenLine(message)) {
+                redactNextBody.set(Boolean.TRUE);
+            } else {
+                redactNextBody.remove();
+            }
+        } else if (message.startsWith("{") || message.startsWith("[")) {
+            if (Boolean.TRUE.equals(redactNextBody.get())) {
+                redactNextBody.remove();
+                return REALTIME_TOKEN_REDACTED;
+            }
+        }
+        return message;
     }
 
     private HttpLoggingInterceptor makeLoggingInterceptor(boolean isDebug) {
-        HttpLoggingInterceptor logging = new HttpLoggingInterceptor();
+        HttpLoggingInterceptor logging = new HttpLoggingInterceptor(
+                message -> HttpLoggingInterceptor.Logger.DEFAULT.log(redactLogLine(message)));
+        // the user token is a credential too: never print it in the debug log
+        logging.redactHeader("QISCUS-SDK-TOKEN");
         logging.setLevel(isDebug ? HttpLoggingInterceptor.Level.BODY : HttpLoggingInterceptor.Level.NONE);
         return logging;
     }
@@ -326,14 +435,14 @@ public class QiscusApi {
 
     @Deprecated
     public Observable<QAccount> loginOrRegister(String email, String password, String username, String avatarUrl) {
-        if (qiscusCore.hasSetupUser()){
-            qiscusCore.clearData();
-        }
         return loginOrRegister(email, password, username, avatarUrl, null);
     }
 
     @Deprecated
     public Observable<QAccount> loginOrRegister(String email, String password, String username, String avatarUrl, JSONObject extras) {
+        if (qiscusCore.hasSetupUser()){
+            qiscusCore.clearData();
+        }
         return api.loginOrRegister(QiscusHashMapUtil.loginOrRegister(
                 email, password, username, avatarUrl, extras == null ? null : extras.toString()
         ))
@@ -531,6 +640,14 @@ public class QiscusApi {
                 .map(jsonElement -> QiscusApiParser.parseQMessage(jsonElement, roomId));
     }
 
+    public Observable<QMessage> getPreviousMessagesById(long roomId, int limit) {
+        return getPreviousMessagesById(roomId, limit, 0);
+    }
+
+    public Observable<QMessage> getNextMessagesById(long roomId, int limit) {
+        return getNextMessagesById(roomId, limit, 0);
+    }
+
     public Observable<QMessage> getPreviousMessagesById(long roomId, int limit, long messageId) {
         Long messageId1 = messageId;
         if (messageId1 == 0) {
@@ -555,6 +672,10 @@ public class QiscusApi {
 
     @Deprecated
     public Observable<QMessage> postComment(QMessage qMessage) {
+        if (isReplyToSystemEvent(qMessage)) {
+            return Observable.error(new QiscusReplyNotAllowedException("can't reply on system_event type"));
+        }
+
         qiscusCore.getChatConfig().getCommentSendingInterceptor().sendComment(qMessage);
         return api.postComment(QiscusHashMapUtil.postComment(qMessage))
                 .map(jsonElement -> {
@@ -607,10 +728,25 @@ public class QiscusApi {
                         }
                     }
 
+                    qMessage.setSender(qUser);
+
                     qiscusCore.getLogger().print("Sent Comment...");
                     return qMessage;
                 })
                 .doOnNext(comment -> EventBus.getDefault().post(new QMessageSentEvent(comment)));
+    }
+
+    private static boolean isReplyToSystemEvent(QMessage message) {
+        if (message.getType() != QMessage.Type.REPLY
+                || message.getPayload() == null || message.getPayload().isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject payload = new JSONObject(message.getPayload());
+            return payload.optString("replied_comment_type").equals("system_event");
+        } catch (JSONException e) {
+            return false;
+        }
     }
 
     public Observable<QMessage> updateMessage(QMessage message) {
@@ -624,6 +760,10 @@ public class QiscusApi {
     }
 
     public Observable<QMessage> sendMessage(QMessage message) {
+        if (isReplyToSystemEvent(message)) {
+            return Observable.error(new QiscusReplyNotAllowedException("can't reply on system_event type"));
+        }
+
         qiscusCore.getChatConfig().getCommentSendingInterceptor().sendComment(message);
         return api.postComment(QiscusHashMapUtil.postComment(message))
                 .map(jsonElement -> {
@@ -675,6 +815,8 @@ public class QiscusApi {
                         }
                     }
 
+                    message.setSender(qUser);
+
                     qiscusCore.getLogger().print("Sent Comment...");
                     return message;
                 })
@@ -682,34 +824,15 @@ public class QiscusApi {
     }
 
     public Observable<QMessage> sendFileMessage(QMessage message, File file, ProgressListener progressUploadListener) {
-        return Observable.create(subscriber -> {
-            long fileLength = file.length();
-
-            RequestBody requestBody = new MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", file.getName(),
-                            new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
-                                int progress = (int) (totalBytes * 100 / fileLength);
-                                progressUploadListener.onProgress(progress);
-                            }))
-                    .build();
-
-            Request request = new Request.Builder()
-                    .url(baseUrl + "api/v2/mobile/upload")
-                    .post(requestBody).build();
-
+        return withRetry("UploadFile", Observable.<QMessage>create(subscriber -> {
             try {
-                Response response = httpClient.newCall(request).execute();
-                JSONObject responseJ = new JSONObject(response.body().string());
-                String result = responseJ.getJSONObject("results").getJSONObject("file").getString("url");
+                String result = executeUpload(file, progressUploadListener);
+
                 message.updateAttachmentUrl(Uri.parse(result).toString());
                 qiscusCore.getDataStore().addOrUpdate(message);
 
                 sendMessage(message)
                         .doOnSubscribe(() -> qiscusCore.getDataStore().addOrUpdate(message))
-                        .doOnError(throwable -> {
-                            subscriber.onError(throwable);
-                        })
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(commentSend -> {
@@ -717,17 +840,114 @@ public class QiscusApi {
                             subscriber.onCompleted();
                         }, throwable -> {
                             qiscusCore.getErrorLogger().print(throwable);
-                            throwable.printStackTrace();
                             subscriber.onError(throwable);
                         });
-
-
-            } catch (IOException | JSONException e) {
+            } catch (Exception e) {
                 qiscusCore.getErrorLogger().print("UploadFile", e);
                 subscriber.onError(e);
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), null);
+    }
 
+    /**
+     * Uploads the file and returns its url. A non 2xx answer becomes an exception whose message
+     * starts with "TOKEN_EXPIRED: " (403, or 422 "Token is expired") or "HTTP &lt;code&gt;: ".
+     */
+    private String executeUpload(File file, ProgressListener progressListener) throws Exception {
+        long fileLength = file.length();
+
+        RequestBody requestBody = new MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", file.getName(),
+                        new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
+                            int progress = (int) (totalBytes * 100 / fileLength);
+                            progressListener.onProgress(progress);
+                        }))
+                .build();
+
+        Request request = new Request.Builder()
+                .url(baseUrl + "api/v2/mobile/upload")
+                .post(requestBody)
+                .build();
+
+        try (Response response = httpClient.newCall(request).execute()) {
+            String bodyString = response.body() != null ? response.body().string() : "";
+
+            if (!response.isSuccessful()) {
+                int code = response.code();
+                String errorMessage = bodyString;
+                try {
+                    JSONObject errorJson = new JSONObject(bodyString);
+                    if (errorJson.has("error")) {
+                        JSONObject errorObj = errorJson.getJSONObject("error");
+                        if (errorObj.has("message")) {
+                            errorMessage = errorObj.getString("message");
+                        } else if (errorObj.has("errors")) {
+                            errorMessage = errorObj.getString("errors");
+                        } else if (errorObj.has("detailed_messages")) {
+                            errorMessage = errorObj.getJSONArray("detailed_messages").optString(0);
+                        }
+                    }
+                } catch (JSONException ignored) {
+                    // the error body is not JSON
+                }
+
+                Exception exception;
+                if ((code == 422 && errorMessage.contains("Token is expired")) || code == 403) {
+                    exception = new Exception("TOKEN_EXPIRED: " + errorMessage);
+                } else {
+                    exception = new Exception("HTTP " + code + ": " + errorMessage);
+                }
+                throw exception;
+            }
+
+            return new JSONObject(bodyString)
+                    .getJSONObject("results")
+                    .getJSONObject("file")
+                    .getString("url");
+        }
+    }
+
+    /**
+     * A client error (4xx, expired token, a reply that is refused locally) fails the same way
+     * again: only network errors and server errors are worth another upload/download.
+     */
+    static boolean isRetryable(Throwable throwable) {
+        if (throwable instanceof Error || throwable instanceof QiscusReplyNotAllowedException) {
+            return false; // e.g. "can't reply on system_event type"
+        }
+        if (throwable instanceof HttpException) {
+            int code = ((HttpException) throwable).code();
+            return code < 400 || code >= 500;
+        }
+        String message = throwable.getMessage();
+        if (message != null && (message.startsWith("TOKEN_EXPIRED: ") || message.startsWith("HTTP 4")
+                || message.startsWith("HTTP Error 4"))) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Retries the source up to 2 more times (3 tries in total), waiting 1 s then 2 s, unless the
+     * error is not retryable (see {@link #isRetryable(Throwable)}).
+     */
+    private <T> Observable<T> withRetry(String tag, Observable<T> source, @Nullable Runnable onRetry) {
+        return source.retryWhen(errors -> errors
+                .zipWith(Observable.range(1, 3), (error, retryCount) -> new Pair<>(error, retryCount))
+                .flatMap(pair -> {
+                    Throwable throwable = pair.first;
+                    int retryCount = pair.second;
+                    if (retryCount < 3 && isRetryable(throwable)) {
+                        qiscusCore.getErrorLogger().print(tag,
+                                "Retry " + retryCount + " after " + retryCount + " s: " + throwable.getMessage());
+                        if (onRetry != null) {
+                            onRetry.run();
+                        }
+                        return Observable.timer(retryCount, TimeUnit.SECONDS);
+                    }
+                    return Observable.error(throwable);
+                }));
     }
 
     @Deprecated
@@ -771,116 +991,82 @@ public class QiscusApi {
 
     @Deprecated
     public Observable<Uri> uploadFile(File file, ProgressListener progressListener) {
-        return Observable.create(subscriber -> {
-            long fileLength = file.length();
-
-            RequestBody requestBody = new MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", file.getName(),
-                            new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
-                                int progress = (int) (totalBytes * 100 / fileLength);
-                                progressListener.onProgress(progress);
-                            }))
-                    .build();
-
-            Request request = new Request.Builder()
-                    .url(baseUrl + "api/v2/mobile/upload")
-                    .post(requestBody).build();
-
+        return withRetry("UploadFile", Observable.<Uri>create(subscriber -> {
             try {
-                Response response = httpClient.newCall(request).execute();
-                JSONObject responseJ = new JSONObject(response.body().string());
-                String result = responseJ.getJSONObject("results").getJSONObject("file").getString("url");
-
+                String result = executeUpload(file, progressListener);
                 subscriber.onNext(Uri.parse(result));
                 subscriber.onCompleted();
-            } catch (IOException | JSONException e) {
+            } catch (Exception e) {
                 qiscusCore.getErrorLogger().print("UploadFile", e);
                 subscriber.onError(e);
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), null);
     }
 
     public Observable<Uri> upload(File file, ProgressListener progressListener) {
-        return Observable.create(subscriber -> {
-            long fileLength = file.length();
-
-            RequestBody requestBody = new MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("file", file.getName(),
-                            new CountingFileRequestBody(qiscusCore, file, totalBytes -> {
-                                int progress = (int) (totalBytes * 100 / fileLength);
-                                progressListener.onProgress(progress);
-                            }))
-                    .build();
-
-            Request request = new Request.Builder()
-                    .url(baseUrl + "api/v2/mobile/upload")
-                    .post(requestBody).build();
-
+        return withRetry("UploadFile", Observable.<Uri>create(subscriber -> {
             try {
-                Response response = httpClient.newCall(request).execute();
-                JSONObject responseJ = new JSONObject(response.body().string());
-                String result = responseJ.getJSONObject("results").getJSONObject("file").getString("url");
-
+                String result = executeUpload(file, progressListener);
                 subscriber.onNext(Uri.parse(result));
                 subscriber.onCompleted();
-            } catch (IOException | JSONException e) {
+            } catch (Exception e) {
                 qiscusCore.getErrorLogger().print("UploadFile", e);
                 subscriber.onError(e);
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), null);
     }
 
     public Observable<File> downloadFile(String url, String fileName, ProgressListener progressListener) {
-        return Observable.create(subscriber -> {
+        return withRetry("DownloadFile", Observable.<File>create(subscriber -> {
             InputStream inputStream = null;
             FileOutputStream fos = null;
+            Response response = null;
             try {
                 Request request = new Request.Builder().url(url).build();
+                response = httpClient.newCall(request).execute();
 
-                Response response = httpClient.newCall(request).execute();
+                if (!response.isSuccessful()) {
+                    String errorBody = response.body() != null ? response.body().string() : "No response body";
+                    throw new IOException("HTTP Error " + response.code() + ": " + errorBody);
+                }
 
+                ResponseBody responseBody = response.body();
+                if (responseBody == null) {
+                    throw new IOException("Empty response body");
+                }
+
+                long fileLength = responseBody.contentLength();
                 File output = new File(QiscusFileUtil.generateFilePath(fileName));
                 fos = new FileOutputStream(output.getPath());
-                if (!response.isSuccessful()) {
-                    throw new IOException();
-                } else {
-                    ResponseBody responseBody = response.body();
-                    long fileLength = responseBody.contentLength();
 
-                    inputStream = responseBody.byteStream();
-                    byte[] buffer = new byte[4096];
-                    long total = 0;
-                    int count;
-                    while ((count = inputStream.read(buffer)) != -1) {
-                        total += count;
-                        long totalCurrent = total;
-                        if (fileLength > 0) {
-                            progressListener.onProgress((totalCurrent * 100 / fileLength));
-                        }
-                        fos.write(buffer, 0, count);
+                inputStream = responseBody.byteStream();
+                byte[] buffer = new byte[4096];
+                long total = 0;
+                int count;
+                while ((count = inputStream.read(buffer)) != -1) {
+                    total += count;
+                    if (fileLength > 0) {
+                        progressListener.onProgress((total * 100) / fileLength);
                     }
-                    fos.flush();
-
-                    subscriber.onNext(output);
-                    subscriber.onCompleted();
+                    fos.write(buffer, 0, count);
                 }
+                fos.flush();
+
+                subscriber.onNext(output);
+                subscriber.onCompleted();
             } catch (Exception e) {
-                throw OnErrorThrowable.from(OnErrorThrowable.addValueAsLastCause(e, url));
+                qiscusCore.getErrorLogger().print("DownloadFile", e);
+                subscriber.onError(OnErrorThrowable.addValueAsLastCause(e, url));
             } finally {
                 try {
-                    if (fos != null) {
-                        fos.close();
-                    }
-                    if (inputStream != null) {
-                        inputStream.close();
-                    }
+                    if (fos != null) fos.close();
+                    if (inputStream != null) inputStream.close();
+                    if (response != null) response.close();
                 } catch (IOException ignored) {
                     //Do nothing
                 }
             }
-        }, Emitter.BackpressureMode.BUFFER);
+        }, Emitter.BackpressureMode.BUFFER), () -> progressListener.onProgress(0));
     }
 
     public Observable<QChatRoom> updateChatRoom(long roomId, String name, String avatarURL, JSONObject extras) {
@@ -908,7 +1094,7 @@ public class QiscusApi {
     }
 
     public Observable<Void> removeDeviceToken(String token) {
-        return api.registerFcmToken(QiscusHashMapUtil.removeFcmToken(token))
+        return api.removeDeviceToken(QiscusHashMapUtil.removeFcmToken(token))
                 .map(jsonElement -> null);
     }
 
@@ -1006,6 +1192,7 @@ public class QiscusApi {
                     actor.setId(account.getId());
                     actor.setName(account.getName());
                     actor.setAvatarUrl(account.getAvatarUrl());
+                    actor.setExtras(account.getExtras());
 
                     List<QiscusDeleteCommentHandler.DeletedCommentsData.DeletedComment> deletedComments = new ArrayList<>();
                     for (QMessage comment : comments) {
@@ -1038,6 +1225,7 @@ public class QiscusApi {
                     actor.setId(account.getId());
                     actor.setName(account.getName());
                     actor.setAvatarUrl(account.getAvatarUrl());
+                    actor.setExtras(account.getExtras());
 
                     List<QiscusDeleteCommentHandler.DeletedCommentsData.DeletedComment> deletedComments = new ArrayList<>();
                     for (QMessage comment : comments) {
@@ -1227,6 +1415,7 @@ public class QiscusApi {
                         .connectTimeout(60, TimeUnit.SECONDS)
                         .readTimeout(60, TimeUnit.SECONDS)
                         .addInterceptor(this::headersInterceptor)
+                        .addInterceptor(this::rtoInterceptor)
                         .addInterceptor(
                                 makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
                         )
@@ -1238,6 +1427,7 @@ public class QiscusApi {
                         .connectTimeout(60, TimeUnit.SECONDS)
                         .readTimeout(60, TimeUnit.SECONDS)
                         .addInterceptor(this::headersInterceptor)
+                        .addInterceptor(this::rtoInterceptor)
                         .addInterceptor(
                                 makeLoggingInterceptor(qiscusCore.getChatConfig().isEnableLog())
                         )
@@ -1399,6 +1589,35 @@ public class QiscusApi {
                 .map(JsonElement::getAsJsonObject);
     }
 
+    /**
+     * One-time token for the Phoenix realtime gateway socket. Every connect and reconnect needs a
+     * NEW token, never cache the result. Emits an error when the response has no token.
+     */
+    public Observable<String> getRealtimeToken() {
+        return api.getRealtimeToken()
+                .map(QiscusApiParser::parseRealtimeToken)
+                .map(token -> {
+                    if (token == null) {
+                        throw new IllegalStateException("realtime_token response has no token");
+                    }
+                    return token;
+                });
+    }
+
+    /**
+     * Token that authorizes joining one room channel on the Phoenix realtime gateway.
+     */
+    public Observable<String> getRealtimeRoomToken(long roomId) {
+        return api.getRealtimeRoomToken(roomId)
+                .map(QiscusApiParser::parseRealtimeToken)
+                .map(token -> {
+                    if (token == null) {
+                        throw new IllegalStateException("realtime_room_token response has no token");
+                    }
+                    return token;
+                });
+    }
+
     public Observable<QiscusMQTT> getMQTT() {
         return api.getMQTT()
                 .map(QiscusApiParser::parseMQTT);
@@ -1465,7 +1684,7 @@ public class QiscusApi {
         @GET("api/v2/mobile/load_comments")
         Observable<JsonElement> getComments(
                 @Query("topic_id") long roomId,
-                @Query("last_comment_id") long lastCommentId,
+                @Query("last_comment_id") Long lastCommentId,
                 @Query("after") boolean after,
                 @Query("limit") int limit
         );
@@ -1661,6 +1880,14 @@ public class QiscusApi {
 
         @GET("api/v2/mobile/mqtt_config")
         Observable<JsonElement> getMQTT(
+        );
+
+        @GET("api/v2/mobile/realtime_token")
+        Observable<JsonElement> getRealtimeToken();
+
+        @GET("api/v2/mobile/realtime_room_token")
+        Observable<JsonElement> getRealtimeRoomToken(
+                @Query("room_id") long roomId
         );
 
     }

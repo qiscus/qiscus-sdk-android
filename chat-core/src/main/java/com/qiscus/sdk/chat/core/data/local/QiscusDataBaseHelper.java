@@ -16,12 +16,12 @@
 
 package com.qiscus.sdk.chat.core.data.local;
 
+import android.content.Context;
 import android.database.Cursor;
 import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteDiskIOException;
-import android.os.Build;
-import android.os.Environment;
+import android.database.sqlite.SQLiteException;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
@@ -44,56 +44,134 @@ import rx.Observable;
 
 public class QiscusDataBaseHelper implements QiscusDataStore {
 
-    protected SQLiteDatabase sqLiteReadDatabase;
-    protected SQLiteDatabase sqLiteWriteDatabase;
-    private QiscusCore qiscusCore;
+    protected volatile SQLiteDatabase sqLiteReadDatabase;
+    protected volatile SQLiteDatabase sqLiteWriteDatabase;
+    private final QiscusCore qiscusCore;
+    private final QiscusDbOpenHelper dbHelper;
+    // one lock per database file, shared by every helper that opens the same file
+    private final Object dbLock;
+    // while the database is not open, isDatabaseReady() tries to open it again at most this often
+    static final long REOPEN_INTERVAL_MS = 30_000L;
+    private volatile long lastReopenAttemptMs;
 
     public QiscusDataBaseHelper(QiscusCore qiscusCore, String localPrefKey) {
         this.qiscusCore = qiscusCore;
-        QiscusDbOpenHelper qiscusDbOpenHelper = new QiscusDbOpenHelper(qiscusCore, localPrefKey);
+        // one open helper (one connection pool) per database file, so a repeated setup of the
+        // same app id does not open a second pool on the same file and lock it
+        dbHelper = QiscusDbOpenHelper.getInstance(qiscusCore, localPrefKey);
+        dbLock = dbHelper.getLock();
         try {
-            sqLiteReadDatabase = qiscusDbOpenHelper.getReadableDatabase();
-            sqLiteWriteDatabase = qiscusDbOpenHelper.getWritableDatabase();
-        }catch (SQLiteDiskIOException e){
-
-            File externalStorage = Environment.getExternalStorageDirectory();
-            StatFs stat = new StatFs(externalStorage.getPath());
-            long bytesAvailable;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
-                bytesAvailable = stat.getAvailableBytes();
-            } else {
-                bytesAvailable = (long) stat.getBlockSize() * (long) stat.getAvailableBlocks();
+            synchronized (dbLock) {
+                sqLiteReadDatabase = dbHelper.getReadableDatabase();
+                sqLiteWriteDatabase = dbHelper.getWritableDatabase();
             }
-
-            long minRequiredBytes = 10 * 1024 * 1024;
-
-            if (bytesAvailable < minRequiredBytes) {
-                Toast.makeText(qiscusCore.getApps().getApplicationContext(), "There is not enough storage space. Please clean the storage space.", Toast.LENGTH_LONG).show();
-            } else {
-                new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                    try {
-                        sqLiteReadDatabase = qiscusDbOpenHelper.getReadableDatabase();
-                        sqLiteWriteDatabase = qiscusDbOpenHelper.getWritableDatabase();
-                    }catch (SQLiteDiskIOException d){
-
-                    }
-                }, 3000);
-            }
+        } catch (SQLiteDiskIOException e) {
+            qiscusCore.getErrorLogger().print("QiscusDB", e);
+            lastReopenAttemptMs = System.currentTimeMillis();
+            handleDiskIOException(qiscusCore.getApps(), e);
         }
+    }
 
+    /**
+     * The comments table and the "older than" query read the timestamp; a message built by hand
+     * without one is stored with the current time instead of crashing.
+     */
+    private void ensureTimestamp(QMessage qMessage, String caller) {
+        if (qMessage.getTimestamp() == null) {
+            qMessage.setTimestamp(new Date());
+            qiscusCore.getErrorLogger().print("QiscusCore",
+                    "call the func getDataStore()." + caller + "() without set timestamp in messageId : "
+                            + qMessage.getId() + ", will overwrite with the current date");
+        }
+    }
+
+    /**
+     * @return true when the database is open. When it is not (it failed to open), it is opened
+     * again here, at most once per {@link #REOPEN_INTERVAL_MS}, so a temporary failure (full
+     * storage, I/O error) does not turn every read and write into a no-op until the process dies.
+     */
+    private boolean isDatabaseReady() {
+        if (sqLiteReadDatabase != null && sqLiteWriteDatabase != null) {
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (!shouldRetryOpen(now, lastReopenAttemptMs)) {
+            return false;
+        }
+        synchronized (dbLock) {
+            if (sqLiteReadDatabase != null && sqLiteWriteDatabase != null) {
+                return true;
+            }
+            if (!shouldRetryOpen(now, lastReopenAttemptMs)) {
+                return false;
+            }
+            lastReopenAttemptMs = now;
+            try {
+                sqLiteReadDatabase = dbHelper.getReadableDatabase();
+                sqLiteWriteDatabase = dbHelper.getWritableDatabase();
+            } catch (SQLiteException e) {
+                qiscusCore.getErrorLogger().print("QiscusDB", e);
+            }
+            return sqLiteReadDatabase != null && sqLiteWriteDatabase != null;
+        }
+    }
+
+    static boolean shouldRetryOpen(long now, long lastAttemptMs) {
+        return now - lastAttemptMs >= REOPEN_INTERVAL_MS;
+    }
+
+    private void handleDiskIOException(Context context, SQLiteDiskIOException e) {
+        File dbDir = context.getDatabasePath(dbHelper.getDatabaseName()).getParentFile();
+        File targetDir = (dbDir != null && dbDir.exists()) ? dbDir : context.getFilesDir();
+        long bytesAvailable = new StatFs(targetDir.getPath()).getAvailableBytes();
+        long minRequiredBytes = 10 * 1024 * 1024;
+
+        if (bytesAvailable < minRequiredBytes) {
+            new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(context.getApplicationContext(),
+                            "There is not enough storage space. Please clean the storage space.",
+                            Toast.LENGTH_LONG).show()
+            );
+        } else {
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                try {
+                    synchronized (dbLock) {
+                        sqLiteReadDatabase = dbHelper.getReadableDatabase();
+                        sqLiteWriteDatabase = dbHelper.getWritableDatabase();
+                    }
+                } catch (SQLiteDiskIOException d) {
+                    File dbFile = context.getDatabasePath(dbHelper.getDatabaseName());
+                    File walFile = new File(dbFile.getPath() + "-wal");
+                    File shmFile = new File(dbFile.getPath() + "-shm");
+                    File retryDbDir = dbFile.getParentFile();
+                    long freeBytes = (retryDbDir != null && retryDbDir.exists())
+                            ? new StatFs(retryDbDir.getPath()).getAvailableBytes() : -1;
+                    qiscusCore.getErrorLogger().print("QiscusDB",
+                            "DB retry failed after SQLiteDiskIOException"
+                                    + " | free=" + (freeBytes / 1024 / 1024) + "MB"
+                                    + " | db=" + dbFile.exists() + "/" + (dbFile.length() / 1024) + "KB"
+                                    + " | wal=" + walFile.exists() + "/" + (walFile.length() / 1024) + "KB"
+                                    + " | shm=" + shmFile.exists() + "/" + (shmFile.length() / 1024) + "KB"
+                                    + " | err=" + d.getMessage());
+                }
+            }, 3000);
+        }
     }
 
     @Override
     public void add(QChatRoom qChatRoom) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.RoomTable.TABLE_NAME, null,
-                    QiscusDb.RoomTable.toContentValues(qChatRoom), SQLiteDatabase.CONFLICT_ABORT);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.RoomTable.TABLE_NAME, null,
+                        QiscusDb.RoomTable.toContentValues(qChatRoom), SQLiteDatabase.CONFLICT_ABORT);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
 
         if (qChatRoom.getParticipants() != null) {
@@ -110,6 +188,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public boolean isContains(QChatRoom qChatRoom) {
+        if (!isDatabaseReady()) return false;
         String query = "SELECT * FROM "
                 + QiscusDb.RoomTable.TABLE_NAME + " WHERE "
                 + QiscusDb.RoomTable.COLUMN_ID + " = " + qChatRoom.getId();
@@ -122,16 +201,19 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void update(QChatRoom qChatRoom) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.RoomTable.COLUMN_ID + " = " + qChatRoom.getId();
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.update(QiscusDb.RoomTable.TABLE_NAME, QiscusDb.RoomTable.toContentValues(qChatRoom), where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.update(QiscusDb.RoomTable.TABLE_NAME, QiscusDb.RoomTable.toContentValues(qChatRoom), where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
 
         if (qChatRoom.getParticipants() != null && !qChatRoom.getParticipants().isEmpty()) {
@@ -149,6 +231,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void addOrUpdate(QChatRoom qChatRoom) {
+        if (!isDatabaseReady()) return;
         if (!isContains(qChatRoom)) {
             add(qChatRoom);
         } else {
@@ -158,6 +241,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QChatRoom getChatRoom(long id) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.RoomTable.TABLE_NAME + " WHERE "
                 + QiscusDb.RoomTable.COLUMN_ID + " = " + id;
@@ -191,6 +275,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QChatRoom getChatRoom(String email) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.RoomMemberTable.TABLE_NAME + " WHERE "
                 + QiscusDb.RoomMemberTable.COLUMN_USER_EMAIL
@@ -217,6 +302,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QChatRoom getChatRoomWithUniqueId(String uniqueId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.RoomTable.TABLE_NAME + " WHERE "
                 + QiscusDb.RoomTable.COLUMN_UNIQUE_ID + " = " + DatabaseUtils.sqlEscapeString(uniqueId);
@@ -240,11 +326,13 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QChatRoom> getChatRooms(int limit) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         return getChatRooms(limit, -1);
     }
 
     @Override
     public List<QChatRoom> getChatRooms(int limit, int offset) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String roomTableName = QiscusDb.RoomTable.TABLE_NAME;
         String commentTableName = QiscusDb.CommentTable.TABLE_NAME;
         String query = "SELECT " + roomTableName + ".*" + " FROM "
@@ -290,6 +378,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QChatRoom> getChatRooms(List<Long> roomIds, List<String> uniqueIds) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         List<QChatRoom> qChatRooms = new ArrayList<>();
         if (roomIds.isEmpty() && uniqueIds.isEmpty()) {
             return qChatRooms;
@@ -331,36 +420,43 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void deleteChatRoom(long roomId) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.RoomTable.COLUMN_ID + " = " + roomId;
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.delete(QiscusDb.RoomTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.RoomTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void addRoomMember(long roomId, QParticipant qParticipant) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.RoomMemberTable.TABLE_NAME, null,
-                    QiscusDb.RoomMemberTable.toContentValues(roomId, qParticipant), SQLiteDatabase.CONFLICT_ABORT);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.RoomMemberTable.TABLE_NAME, null,
+                        QiscusDb.RoomMemberTable.toContentValues(roomId, qParticipant), SQLiteDatabase.CONFLICT_ABORT);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
         addOrUpdate(qParticipant);
     }
 
     @Override
     public boolean isContainsRoomMember(long roomId, String email) {
+        if (!isDatabaseReady()) return false;
         String query = "SELECT * FROM "
                 + QiscusDb.RoomMemberTable.TABLE_NAME + " WHERE "
                 + QiscusDb.RoomMemberTable.COLUMN_ROOM_ID + " = " + roomId
@@ -375,18 +471,21 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void updateRoomMember(long roomId, QParticipant qParticipant) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.RoomMemberTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
                 + QiscusDb.RoomMemberTable.COLUMN_USER_EMAIL + " = " + DatabaseUtils.sqlEscapeString(qParticipant.getId());
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.update(QiscusDb.RoomMemberTable.TABLE_NAME,
-                    QiscusDb.RoomMemberTable.toContentValues(roomId, qParticipant), where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.update(QiscusDb.RoomMemberTable.TABLE_NAME,
+                        QiscusDb.RoomMemberTable.toContentValues(roomId, qParticipant), where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
 
         addOrUpdate(qParticipant);
@@ -394,15 +493,18 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void addOrUpdateRoomMember(long roomId, QParticipant qParticipant) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.RoomMemberTable.TABLE_NAME, null,
-                    QiscusDb.RoomMemberTable.toContentValues(roomId, qParticipant), SQLiteDatabase.CONFLICT_REPLACE);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.RoomMemberTable.TABLE_NAME, null,
+                        QiscusDb.RoomMemberTable.toContentValues(roomId, qParticipant), SQLiteDatabase.CONFLICT_REPLACE);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
 
         addOrUpdate(qParticipant);
@@ -410,6 +512,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QParticipant> getRoomMembers(long roomId) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String query = "SELECT * FROM "
                 + QiscusDb.RoomMemberTable.TABLE_NAME + " WHERE "
                 + QiscusDb.RoomMemberTable.COLUMN_ROOM_ID + " = " + roomId;
@@ -430,51 +533,61 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void deleteRoomMember(long roomId, String email) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.RoomMemberTable.COLUMN_ROOM_ID + " = " + roomId
                 + " AND " + QiscusDb.RoomMemberTable.COLUMN_USER_EMAIL + " = " + DatabaseUtils.sqlEscapeString(email);
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.delete(QiscusDb.RoomMemberTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.RoomMemberTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void deleteRoomMembers(long roomId) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.RoomMemberTable.COLUMN_ROOM_ID + " = " + roomId;
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.delete(QiscusDb.RoomMemberTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.RoomMemberTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void add(QParticipant qParticipant) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.MemberTable.TABLE_NAME, null,
-                    QiscusDb.MemberTable.toContentValues(qParticipant), SQLiteDatabase.CONFLICT_ABORT);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.MemberTable.TABLE_NAME, null,
+                        QiscusDb.MemberTable.toContentValues(qParticipant), SQLiteDatabase.CONFLICT_ABORT);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public boolean isContains(QParticipant qParticipant) {
+        if (!isDatabaseReady()) return false;
         String query = "SELECT * FROM "
                 + QiscusDb.MemberTable.TABLE_NAME + " WHERE "
                 + QiscusDb.MemberTable.COLUMN_USER_EMAIL + " = " + DatabaseUtils.sqlEscapeString(qParticipant.getId());
@@ -487,88 +600,99 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void update(QParticipant qParticipant) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.MemberTable.COLUMN_USER_EMAIL + " = " + DatabaseUtils.sqlEscapeString(qParticipant.getId());
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.update(QiscusDb.MemberTable.TABLE_NAME,
-                    QiscusDb.MemberTable.toContentValues(qParticipant), where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.update(QiscusDb.MemberTable.TABLE_NAME,
+                        QiscusDb.MemberTable.toContentValues(qParticipant), where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void addOrUpdate(QParticipant qParticipant) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.MemberTable.TABLE_NAME, null,
-                    QiscusDb.MemberTable.toContentValues(qParticipant), SQLiteDatabase.CONFLICT_REPLACE);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.MemberTable.TABLE_NAME, null,
+                        QiscusDb.MemberTable.toContentValues(qParticipant), SQLiteDatabase.CONFLICT_REPLACE);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public QParticipant getMember(String email) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.MemberTable.TABLE_NAME + " WHERE "
                 + QiscusDb.MemberTable.COLUMN_USER_EMAIL + " = " + DatabaseUtils.sqlEscapeString(email);
 
         Cursor cursor = sqLiteReadDatabase.rawQuery(query, null);
-
         try {
-            if (cursor != null && cursor.moveToNext()) {
-                QParticipant qParticipant = QiscusDb.MemberTable.getMember(cursor);
-                cursor.close();
-                return qParticipant;
-            } else {
-                cursor.close();
-                return null;
+            if (cursor.moveToNext()) {
+                return QiscusDb.MemberTable.getMember(cursor);
             }
+            return null;
         } catch (Exception e) {
-            cursor.close();
             qiscusCore.getErrorLogger().print(e);
             return null;
+        } finally {
+            cursor.close();
         }
     }
 
     @Override
     public void add(QMessage qiscusMessage) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.CommentTable.TABLE_NAME, null,
-                    QiscusDb.CommentTable.toContentValues(qiscusMessage), SQLiteDatabase.CONFLICT_ABORT);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        ensureTimestamp(qiscusMessage, "add");
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.CommentTable.TABLE_NAME, null,
+                        QiscusDb.CommentTable.toContentValues(qiscusMessage), SQLiteDatabase.CONFLICT_ABORT);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void saveLocalPath(long roomId, long commentId, String localPath) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.FilesTable.TABLE_NAME, null,
-                    QiscusDb.FilesTable.toContentValues(roomId, commentId, localPath), SQLiteDatabase.CONFLICT_ABORT);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.FilesTable.TABLE_NAME, null,
+                        QiscusDb.FilesTable.toContentValues(roomId, commentId, localPath), SQLiteDatabase.CONFLICT_ABORT);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public boolean isContains(QMessage qiscusMessage) {
+        if (!isDatabaseReady()) return false;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_UNIQUE_ID + " = " + DatabaseUtils.sqlEscapeString(qiscusMessage.getUniqueId());
@@ -581,6 +705,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public boolean isContainsFileOfComment(long commentId) {
+        if (!isDatabaseReady()) return false;
         String query = "SELECT * FROM "
                 + QiscusDb.FilesTable.TABLE_NAME + " WHERE "
                 + QiscusDb.FilesTable.COLUMN_COMMENT_ID + " = " + commentId;
@@ -593,81 +718,99 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void update(QMessage qiscusMessage) {
+        if (!isDatabaseReady()) return;
+        ensureTimestamp(qiscusMessage, "update");
         String where = QiscusDb.CommentTable.COLUMN_UNIQUE_ID + " = " + DatabaseUtils.sqlEscapeString(qiscusMessage.getUniqueId());
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.update(QiscusDb.CommentTable.TABLE_NAME, QiscusDb.CommentTable.toContentValues(qiscusMessage), where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.update(QiscusDb.CommentTable.TABLE_NAME, QiscusDb.CommentTable.toContentValues(qiscusMessage), where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void updateLocalPath(long roomId, long commentId, String localPath) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.FilesTable.COLUMN_COMMENT_ID + " = " + commentId;
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.update(QiscusDb.FilesTable.TABLE_NAME,
-                    QiscusDb.FilesTable.toContentValues(roomId, commentId, localPath), where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.update(QiscusDb.FilesTable.TABLE_NAME,
+                        QiscusDb.FilesTable.toContentValues(roomId, commentId, localPath), where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void addOrUpdate(QMessage qiscusMessage) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.CommentTable.TABLE_NAME, null,
-                    QiscusDb.CommentTable.toContentValues(qiscusMessage), SQLiteDatabase.CONFLICT_REPLACE);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        ensureTimestamp(qiscusMessage, "addOrUpdate");
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.CommentTable.TABLE_NAME, null,
+                        QiscusDb.CommentTable.toContentValues(qiscusMessage), SQLiteDatabase.CONFLICT_REPLACE);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void addOrUpdateLocalPath(long roomId, long commentId, String localPath) {
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.FilesTable.TABLE_NAME, null,
-                    QiscusDb.FilesTable.toContentValues(roomId, commentId, localPath), SQLiteDatabase.CONFLICT_REPLACE);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.insertWithOnConflict(QiscusDb.FilesTable.TABLE_NAME, null,
+                        QiscusDb.FilesTable.toContentValues(roomId, commentId, localPath), SQLiteDatabase.CONFLICT_REPLACE);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void delete(QMessage qiscusMessage) {
+        if (!isDatabaseReady()) return;
         String where = QiscusDb.CommentTable.COLUMN_UNIQUE_ID + " = " + DatabaseUtils.sqlEscapeString(qiscusMessage.getUniqueId());
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
         deleteLocalPath(qiscusMessage.getId());
     }
 
     @Override
     public boolean deleteCommentsByRoomId(long roomId) {
+        if (!isDatabaseReady()) return false;
         List<QMessage> comments = getComments(roomId);
 
         if (comments.isEmpty()) {
@@ -679,14 +822,16 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
         }
 
         String where = QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId;
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
 
         return true;
@@ -694,6 +839,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public boolean deleteCommentsByRoomId(long roomId, long timestampOffset) {
+        if (!isDatabaseReady()) return false;
         List<QMessage> comments = getComments(roomId, timestampOffset);
 
         if (comments.isEmpty()) {
@@ -707,14 +853,16 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
         String where = QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
                 + QiscusDb.CommentTable.COLUMN_TIME + " <= " + timestampOffset;
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
 
         return true;
@@ -722,6 +870,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void updateLastDeliveredComment(long roomId, long commentId) {
+        if (!isDatabaseReady()) return;
         String sql = "UPDATE " + QiscusDb.CommentTable.TABLE_NAME
                 + " SET " + QiscusDb.CommentTable.COLUMN_STATE + " = " + QMessage.STATE_DELIVERED
                 + " WHERE " + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId
@@ -729,19 +878,22 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
                 + " AND " + QiscusDb.CommentTable.COLUMN_ID + " != -1"
                 + " AND " + QiscusDb.CommentTable.COLUMN_STATE + " < " + QMessage.STATE_DELIVERED;
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.execSQL(sql);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.execSQL(sql);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public void updateLastReadComment(long roomId, long commentId) {
+        if (!isDatabaseReady()) return;
         String sql = "UPDATE " + QiscusDb.CommentTable.TABLE_NAME
                 + " SET " + QiscusDb.CommentTable.COLUMN_STATE + " = " + QMessage.STATE_READ
                 + " WHERE " + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId
@@ -749,19 +901,22 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
                 + " AND " + QiscusDb.CommentTable.COLUMN_ID + " != -1"
                 + " AND " + QiscusDb.CommentTable.COLUMN_STATE + " < " + QMessage.STATE_READ;
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            sqLiteWriteDatabase.execSQL(sql);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                sqLiteWriteDatabase.execSQL(sql);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public File getLocalPath(long commentId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.FilesTable.TABLE_NAME + " WHERE "
                 + QiscusDb.FilesTable.COLUMN_COMMENT_ID + " = " + commentId;
@@ -782,25 +937,29 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void deleteLocalPath(long commentId) {
+        if (!isDatabaseReady()) return;
         File file = getLocalPath(commentId);
         if (file != null) {
             file.delete();
         }
 
-        sqLiteWriteDatabase.beginTransactionNonExclusive();
-        try {
-            String where = QiscusDb.FilesTable.COLUMN_COMMENT_ID + " = " + commentId;
-            sqLiteWriteDatabase.delete(QiscusDb.FilesTable.TABLE_NAME, where, null);
-            sqLiteWriteDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteWriteDatabase.endTransaction();
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransactionNonExclusive();
+            try {
+                String where = QiscusDb.FilesTable.COLUMN_COMMENT_ID + " = " + commentId;
+                sqLiteWriteDatabase.delete(QiscusDb.FilesTable.TABLE_NAME, where, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 
     @Override
     public QMessage getComment(String uniqueId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_UNIQUE_ID + " = " + DatabaseUtils.sqlEscapeString(uniqueId);
@@ -827,6 +986,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
     }
 
     private QMessage getComment(long id) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ID + " = " + id;
@@ -854,6 +1014,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QMessage getCommentByBeforeId(long beforeId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_COMMENT_BEFORE_ID + " = " + beforeId;
@@ -881,6 +1042,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> getComments(long roomId) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
@@ -909,6 +1071,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> getComments(long roomId, int limit) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
@@ -938,6 +1101,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> getComments(long roomId, long timestampOffset) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
@@ -983,6 +1147,8 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> getOlderCommentsThan(QMessage qiscusMessage, long roomId, int limit) {
+        if (!isDatabaseReady()) return new ArrayList<>();
+        ensureTimestamp(qiscusMessage, "getOlderCommentsThan");
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
@@ -1021,6 +1187,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> getCommentsAfter(QMessage qiscusMessage, long roomId) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         QMessage savedComment = getComment(qiscusMessage.getId());
         if (savedComment == null) {
             return new ArrayList<>();
@@ -1064,6 +1231,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QMessage getLatestComment() {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ID + " != -1 " + " AND "
@@ -1102,6 +1270,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QMessage getLatestComment(long roomId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME
                 + " WHERE " + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
@@ -1130,6 +1299,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QMessage getLatestDeliveredComment(long roomId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ID + " != -1 "
@@ -1159,6 +1329,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public QMessage getLatestReadComment(long roomId) {
+        if (!isDatabaseReady()) return null;
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ID + " != -1 "
@@ -1188,6 +1359,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> getPendingComments() {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String query = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_STATE + " = " + QMessage.STATE_PENDING
@@ -1230,6 +1402,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> searchComments(String query, long roomId, int limit, int offset) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String sql = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_ROOM_ID + " = " + roomId + " AND "
@@ -1260,6 +1433,7 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public List<QMessage> searchComments(String query, int limit, int offset) {
+        if (!isDatabaseReady()) return new ArrayList<>();
         String sql = "SELECT * FROM "
                 + QiscusDb.CommentTable.TABLE_NAME + " WHERE "
                 + QiscusDb.CommentTable.COLUMN_MESSAGE + " LIKE '%" + query + "%' " + " AND "
@@ -1289,18 +1463,21 @@ public class QiscusDataBaseHelper implements QiscusDataStore {
 
     @Override
     public void clear() {
-        sqLiteReadDatabase.beginTransaction();
-        try {
-            sqLiteReadDatabase.delete(QiscusDb.RoomTable.TABLE_NAME, null, null);
-            sqLiteReadDatabase.delete(QiscusDb.MemberTable.TABLE_NAME, null, null);
-            sqLiteReadDatabase.delete(QiscusDb.RoomMemberTable.TABLE_NAME, null, null);
-            sqLiteReadDatabase.delete(QiscusDb.FilesTable.TABLE_NAME, null, null);
-            sqLiteReadDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, null, null);
-            sqLiteReadDatabase.setTransactionSuccessful();
-        } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-        } finally {
-            sqLiteReadDatabase.endTransaction();
+        if (!isDatabaseReady()) return;
+        synchronized (dbLock) {
+            sqLiteWriteDatabase.beginTransaction();
+            try {
+                sqLiteWriteDatabase.delete(QiscusDb.RoomTable.TABLE_NAME, null, null);
+                sqLiteWriteDatabase.delete(QiscusDb.MemberTable.TABLE_NAME, null, null);
+                sqLiteWriteDatabase.delete(QiscusDb.RoomMemberTable.TABLE_NAME, null, null);
+                sqLiteWriteDatabase.delete(QiscusDb.FilesTable.TABLE_NAME, null, null);
+                sqLiteWriteDatabase.delete(QiscusDb.CommentTable.TABLE_NAME, null, null);
+                sqLiteWriteDatabase.setTransactionSuccessful();
+            } catch (Exception e) {
+                qiscusCore.getErrorLogger().print(e);
+            } finally {
+                sqLiteWriteDatabase.endTransaction();
+            }
         }
     }
 

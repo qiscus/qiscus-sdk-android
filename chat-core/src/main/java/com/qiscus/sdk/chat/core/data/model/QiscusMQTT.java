@@ -48,9 +48,10 @@ public class QiscusMQTT {
 
     @Override
     public String toString() {
+        // never print the credentials
         return "QiscusMQTT{" +
-                "usernameMQTT=" + usernameMQTT +
-                ", passwordMQTT='" + passwordMQTT + '\'' +
+                "usernameMQTT=" + (usernameMQTT == null || usernameMQTT.isEmpty() ? "<empty>" : "<redacted>") +
+                ", passwordMQTT=" + (passwordMQTT == null || passwordMQTT.isEmpty() ? "<empty>" : "<redacted>") +
                 '}';
     }
 }

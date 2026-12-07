@@ -28,6 +28,7 @@ import android.os.Handler;
 import android.text.format.DateUtils;
 
 import androidx.annotation.RequiresApi;
+import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
 import androidx.lifecycle.ProcessLifecycleOwner;
 import androidx.security.crypto.EncryptedSharedPreferences;
@@ -42,14 +43,17 @@ import com.qiscus.sdk.chat.core.data.local.QiscusEventCache;
 import com.qiscus.sdk.chat.core.data.model.QAccount;
 import com.qiscus.sdk.chat.core.data.model.QMessage;
 import com.qiscus.sdk.chat.core.data.model.QUser;
+import com.qiscus.sdk.chat.core.data.model.QiscusAppConfig;
 import com.qiscus.sdk.chat.core.data.model.QiscusCoreChatConfig;
 import com.qiscus.sdk.chat.core.data.model.QiscusRefreshToken;
 import com.qiscus.sdk.chat.core.data.remote.QiscusApi;
+import com.qiscus.sdk.chat.core.data.remote.phoenix.RealtimeTransportMode;
 import com.qiscus.sdk.chat.core.data.remote.QiscusClearCommentsHandler;
 import com.qiscus.sdk.chat.core.data.remote.QiscusDeleteCommentHandler;
 import com.qiscus.sdk.chat.core.data.remote.QiscusPusherApi;
 import com.qiscus.sdk.chat.core.data.remote.QiscusResendCommentHelper;
 import com.qiscus.sdk.chat.core.event.QiscusRefreshTokenEvent;
+import com.qiscus.sdk.chat.core.event.QiscusSyncEvent;
 import com.qiscus.sdk.chat.core.event.QiscusUserEvent;
 import com.qiscus.sdk.chat.core.mediator.QiscusMediator;
 import com.qiscus.sdk.chat.core.util.BuildVersionUtil;
@@ -69,8 +73,10 @@ import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.util.Date;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import rx.Observable;
+import rx.Subscription;
 import rx.android.schedulers.AndroidSchedulers;
 import rx.functions.Action1;
 import rx.schedulers.Schedulers;
@@ -110,6 +116,18 @@ public class QiscusCore {
     private Boolean enableRefreshToken = false;
     private String usernameMQTT = "";
     private String paswordMQTT = "";
+    private Subscription appConfigSubscription;
+    // Phoenix realtime gateway, from /config (per app id)
+    private volatile String realtimeTransport = "mqtt";
+    private volatile String realtimeUrl = "";
+    // true while the last /config of this setup failed: the transport in use is the remembered one
+    // (or mqtt), so a later reload must still be allowed for apps that look like "mqtt"
+    private volatile boolean realtimeConfigStale;
+    private final RefreshTracker refreshTracker = new RefreshTracker();
+    private final AtomicBoolean realtimeReloadInFlight = new AtomicBoolean();
+    private volatile Runnable pendingRealtimeReload;
+    private static final int RELOAD_CONFIG_MAX_ATTEMPTS = 3;
+    private static final long RELOAD_CONFIG_RETRY_MS = 15000L;
     public QiscusCore() {
     }
 
@@ -235,8 +253,20 @@ public class QiscusCore {
     public void initWithCustomServer(Application application, String qiscusAppId, String serverBaseUrl,
                                      String mqttBrokerUrl, boolean enableMqttLB, String baseURLLB, String localPrefKey) {
 
+        if (qiscusMediator != null) {
+            // set up again: stop the previous realtime client and sync timer, they would keep
+            // running next to the new ones
+            qiscusMediator.release();
+        }
+
         appInstance = application;
         appId = qiscusAppId;
+        // another server or app id: credentials and transport of the previous setup do not apply
+        usernameMQTT = "";
+        paswordMQTT = "";
+        realtimeTransport = "mqtt";
+        realtimeUrl = "";
+        realtimeConfigStale = false;
 
         appServer = !serverBaseUrl.endsWith("/") ? serverBaseUrl + "/" : serverBaseUrl;
 
@@ -245,6 +275,11 @@ public class QiscusCore {
         appHandler = new Handler(getApps().getApplicationContext().getMainLooper());
         taskExecutor = new ScheduledThreadPoolExecutor(5);
         localDataManager = new LocalDataManager(localPrefKey);
+        // until /config answers, use the transport this app id was on last time: an app on
+        // "phoenix" has no usable MQTT broker, so a failed cold start /config must not fall back
+        // to MQTT for the whole process
+        realtimeTransport = storedRealtimeTransport(localDataManager.getRealtimeTransport());
+        realtimeUrl = storedRealtimeUrl(localDataManager.getRealtimeUrl());
         setUserBuilder = new SetUserBuilder();
         dataStore = new QiscusDataBaseHelper(this, localPrefKey);
         qiscusMediator = new QiscusMediator();
@@ -280,7 +315,12 @@ public class QiscusCore {
     }
 
     private void getAppConfig() {
-        getApi().getAppConfig()
+        // a repeated setup must not let the answer of the previous /config call win
+        if (appConfigSubscription != null && !appConfigSubscription.isUnsubscribed()) {
+            appConfigSubscription.unsubscribe();
+        }
+
+        appConfigSubscription = getApi().getAppConfig()
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(appConfig -> {
@@ -290,31 +330,15 @@ public class QiscusCore {
                         String newAppServer = !appConfig.getBaseURL().endsWith("/") ?
                                 appConfig.getBaseURL() + "/" : appConfig.getBaseURL();
 
-                        if (!oldAppServer.equals(newAppServer)) {
+                        if (!oldAppServer.equals(newAppServer)
+                                && QiscusAndroidUtil.isValidUrl(newAppServer)) {
                             appServer = newAppServer;
                         }
                     }
 
                     getApi().reInitiateInstance();
 
-                    if (!appConfig.getBrokerLBURL().isEmpty()) {
-                        this.baseURLLB = appConfig.getBrokerLBURL();
-                        this.localDataManager.setURLLB(baseURLLB);
-                    }
-
-                    if (!appConfig.getBrokerURL().isEmpty()) {
-
-                        String oldMqttBrokerUrl = this.mqttBrokerUrl;
-                        String newMqttBrokerUrl = String.format("ssl://%s:1885",
-                                appConfig.getBrokerURL());
-
-                        if (!oldMqttBrokerUrl.equals(newMqttBrokerUrl)) {
-                            this.mqttBrokerUrl = newMqttBrokerUrl;
-                            setCacheMqttBrokerUrl(newMqttBrokerUrl, false);
-                        } else {
-                            setCacheMqttBrokerUrl(mqttBrokerUrl, false);
-                        }
-                    }
+                    applyBrokerConfig(appConfig);
 
                     if (appConfig.getSyncInterval() != 0) {
                         heartBeat = appConfig.getSyncInterval();
@@ -328,7 +352,8 @@ public class QiscusCore {
                         networkConnectionInterval = appConfig.getNetworkConnectionInterval();
                     }
 
-                    enableRealtime = appConfig.getEnableRealtime();
+                    // sets enable_realtime too (see applyRealtimeTransportConfig)
+                    applyRealtimeTransportConfig(appConfig);
                     enableSync = appConfig.getEnableSync();
                     enableSyncEvent = appConfig.getEnableSyncEvent();
 
@@ -341,11 +366,19 @@ public class QiscusCore {
                         autoRefreshToken();
                     }
 
+                    // reconnect with the broker (and credentials) of this config
+                    if (getPusherApi().isConnected()) {
+                        getPusherApi().disconnect();
+                    }
                     getPusherApi().initConnect(this);
 
                     ProcessLifecycleOwner.get().getLifecycle().addObserver(qiscusMediator.getActivityCallback());
 
                 }, throwable -> {
+                    realtimeConfigStale = true;
+                    if (getPusherApi().isConnected()) {
+                        getPusherApi().disconnect();
+                    }
                     getErrorLogger().print(throwable);
                     getApi().reInitiateInstance();
                     setCacheMqttBrokerUrl(mqttBrokerUrl, false);
@@ -354,6 +387,172 @@ public class QiscusCore {
                     ProcessLifecycleOwner.get().getLifecycle().addObserver(qiscusMediator.getActivityCallback());
                 });
 
+    }
+
+    private void applyBrokerConfig(QiscusAppConfig appConfig) {
+        if (!appConfig.getBrokerLBURL().isEmpty()
+                && QiscusAndroidUtil.isValidUrl(appConfig.getBrokerLBURL())) {
+            this.baseURLLB = appConfig.getBrokerLBURL();
+            this.localDataManager.setURLLB(baseURLLB);
+        }
+
+        if (!appConfig.getBrokerURL().isEmpty()) {
+            String oldMqttBrokerUrl = this.mqttBrokerUrl;
+            String newMqttBrokerUrl = String.format("ssl://%s:1885",
+                    appConfig.getBrokerURL());
+
+            if (!oldMqttBrokerUrl.equals(newMqttBrokerUrl)) {
+                this.mqttBrokerUrl = newMqttBrokerUrl;
+                setCacheMqttBrokerUrl(newMqttBrokerUrl, false);
+                // the credentials belong to the broker: fetch them again for the new one
+                setUserNameMQTT("");
+                setPasswordMQTT("");
+            } else {
+                setCacheMqttBrokerUrl(mqttBrokerUrl, false);
+            }
+        }
+    }
+
+    /**
+     * Stores enable_realtime and the realtime transport fields. For an app on "phoenix" sdk-api
+     * sends enable_realtime=false (so SDKs without Phoenix poll /sync instead of reaching a
+     * broker); this SDK speaks Phoenix, so realtime stays on when the gateway is usable.
+     */
+    private void applyRealtimeTransportConfig(QiscusAppConfig appConfig) {
+        boolean known = appConfig.isRealtimeTransportKnown();
+        if (keepRememberedTransport(known, localDataManager.getRealtimeTransport() != null)) {
+            // "unknown" (an sdk-api pod whose route table is not loaded): keep the transport this
+            // app id was on, and keep trying /config (it must not overwrite a remembered
+            // "phoenix" with the "mqtt" it parses to)
+            realtimeConfigStale = true;
+        } else {
+            realtimeTransport = appConfig.getRealtimeTransport() == null ? "mqtt" : appConfig.getRealtimeTransport();
+            realtimeUrl = appConfig.getRealtimeUrl() == null ? "" : appConfig.getRealtimeUrl();
+            realtimeConfigStale = false;
+            if (known) {
+                localDataManager.setRealtimeConfig(realtimeTransport, realtimeUrl);
+            }
+        }
+        RealtimeTransportMode configured = RealtimeTransportMode.fromConfig(realtimeTransport);
+        enableRealtime = RealtimeTransportMode.realtimeEnabled(
+                appConfig.getEnableRealtime(), configured, realtimeUrl);
+        getPusherApi().onRealtimeConfigChanged();
+    }
+
+    /**
+     * @return true when a /config answer without a known realtime_transport must not replace the
+     * transport remembered for this app id
+     */
+    static boolean keepRememberedTransport(boolean transportKnown, boolean hasRememberedTransport) {
+        return !transportKnown && hasRememberedTransport;
+    }
+
+    /**
+     * Reloads /config after the realtime gateway announced {@code transport_changed}, and applies
+     * only what a transport switch needs: the broker (an app coming back from "phoenix" gets its
+     * real broker again), enable_realtime and the realtime transport fields. Unlike the initial
+     * config load it never tears down a healthy connection when the request fails; it retries a
+     * few times instead.
+     *
+     * <p>
+     * One reload at a time per QiscusCore: a request that arrives while one is running runs right
+     * after it. The answer is applied on the main thread (where the MQTT callbacks run), only
+     * while a user is still logged in, and only when realtime_transport is a known value: an
+     * sdk-api pod whose route table is not loaded answers "unknown" with realtime off, which must
+     * not switch a working Phoenix client off (it counts as a failed attempt instead).
+     *
+     * @param onApplied called on the main thread once the new transport fields are stored
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public void reloadRealtimeConfig(Runnable onApplied) {
+        if (!realtimeReloadInFlight.compareAndSet(false, true)) {
+            pendingRealtimeReload = onApplied;
+            return;
+        }
+        reloadRealtimeConfig(onApplied, 1);
+    }
+
+    private void reloadRealtimeConfig(Runnable onApplied, int attempt) {
+        if (!hasSetupUser()) {
+            finishRealtimeReload(false);
+            return;
+        }
+        getApi().getAppConfig()
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe(appConfig -> {
+                    if (!hasSetupUser()) {
+                        finishRealtimeReload(false); // logged out meanwhile
+                        return;
+                    }
+                    if (!appConfig.isRealtimeTransportKnown()) {
+                        getLogger().print("QiscusCore", "Realtime config reload: transport not known yet");
+                        retryRealtimeReload(onApplied, attempt);
+                        return;
+                    }
+                    applyBrokerConfig(appConfig);
+                    applyRealtimeTransportConfig(appConfig);
+                    if (onApplied != null) {
+                        onApplied.run();
+                    }
+                    finishRealtimeReload(true);
+                }, throwable -> {
+                    getErrorLogger().print(throwable);
+                    retryRealtimeReload(onApplied, attempt);
+                });
+    }
+
+    private void retryRealtimeReload(Runnable onApplied, int attempt) {
+        if (attempt < RELOAD_CONFIG_MAX_ATTEMPTS && hasSetupUser()) {
+            QiscusAndroidUtil.runOnBackgroundThread(
+                    () -> reloadRealtimeConfig(onApplied, attempt + 1), RELOAD_CONFIG_RETRY_MS);
+        } else {
+            finishRealtimeReload(true);
+        }
+    }
+
+    private void finishRealtimeReload(boolean runPending) {
+        Runnable pending = pendingRealtimeReload;
+        pendingRealtimeReload = null;
+        realtimeReloadInFlight.set(false);
+        if (runPending && pending != null && hasSetupUser()) {
+            reloadRealtimeConfig(pending);
+        }
+    }
+
+    /**
+     * Realtime transport the server selected for this app (/config realtime_transport).
+     *
+     * @return the configured mode; MQTT unless the server said "both" or "phoenix"
+     */
+    public RealtimeTransportMode getRealtimeTransportMode() {
+        return RealtimeTransportMode.fromConfig(realtimeTransport);
+    }
+
+    /**
+     * @return the Phoenix gateway wss:// url from /config, empty when the server sent none
+     */
+    public String getRealtimeUrl() {
+        return realtimeUrl;
+    }
+
+    /**
+     * @return true while the last /config of this setup failed (the transport in use is the one
+     * remembered from an earlier run, or mqtt)
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public boolean isRealtimeConfigStale() {
+        return realtimeConfigStale;
+    }
+
+    /** A stored realtime_transport value: mqtt, both or phoenix (mqtt for anything else). */
+    static String storedRealtimeTransport(String stored) {
+        return RealtimeTransportMode.fromConfig(stored).name().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** A stored realtime_url value: the wss:// url, or "" when it is missing or not wss://. */
+    static String storedRealtimeUrl(String stored) {
+        return RealtimeTransportMode.isValidRealtimeUrl(stored) ? stored.trim() : "";
     }
 
     public long getNetworkConnectionInterval(){
@@ -560,8 +759,43 @@ public class QiscusCore {
         account.setToken(newToken.getToken());
         account.setRefreshToken(newToken.getRefreshToken());
         account.setTokenExpiresAt(newToken.getTokenExpiresAt());
+
+        // the realtime topics contain the token: leave the old ones (the pusher still knows the
+        // token it subscribed with) only now that the refresh succeeded, so a failed refresh
+        // keeps realtime as it was
+        getPusherApi().unsubsribeCommentAndNotification();
         getLocalDataManager()
                 .saveAccountInfo(account);
+
+        // listen on the new token, then catch up
+        getPusherApi().subsribeCommentAndNotification();
+
+        QiscusAndroidUtil.runOnBackgroundThread(() -> {
+            getQiscusResendCommentHelper().cancelAll();
+            getQiscusResendCommentHelper().tryResendPendingComment();
+        });
+
+        getApi().sync()
+                .doOnSubscribe(() -> {
+                    EventBus.getDefault().post((QiscusSyncEvent.STARTED));
+                    getLogger().print("Sync started...");
+                })
+                .doOnCompleted(() -> {
+                    EventBus.getDefault().post((QiscusSyncEvent.COMPLETED));
+                    getLogger().print("Sync completed...");
+                    if (getEnableSyncEvent()) {
+                        getApi().synchronizeEvent(getEventCache().getLastEventId())
+                                .subscribeOn(Schedulers.io())
+                                .subscribe(events -> {
+                                }, getErrorLogger()::print);
+                    }
+                })
+                .subscribeOn(Schedulers.io())
+                .subscribe(getPusherApi()::handleReceivedComment, throwable -> {
+                    getErrorLogger().print(throwable);
+                    EventBus.getDefault().post(QiscusSyncEvent.FAILED);
+                    getLogger().print("Sync failed...");
+                });
     }
 
     /**
@@ -569,17 +803,68 @@ public class QiscusCore {
      */
 
     public void refreshToken(SetRefreshTokenListener listener) {
+        refreshToken(listener, null);
+    }
+
+    /**
+     * Called back when a refresh failed, once no other refresh of this QiscusCore is running.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public interface RefreshFailureListener {
+        /**
+         * @param refreshTokenReplaced true when the stored refresh token is no longer the one
+         *                             this refresh sent (a parallel refresh saved a new one, or
+         *                             the user logged out): its failure is then stale
+         */
+        void onRefreshFailed(Throwable throwable, boolean refreshTokenReplaced);
+    }
+
+    /**
+     * Same as {@link #refreshToken(SetRefreshTokenListener)}; on failure {@code onFailure} is
+     * called instead of {@code listener.onError}, after every other refresh in flight ended.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public void refreshToken(SetRefreshTokenListener listener, @Nullable RefreshFailureListener onFailure) {
         if (hasSetupUser()) {
             QAccount account = localDataManager.getAccountInfo();
-            qiscusMediator.getApi().refreshToken(account.getId(), account.getRefreshToken())
+            final String sentRefreshToken = account.getRefreshToken();
+            refreshTracker.begin();
+            qiscusMediator.getApi().refreshToken(account.getId(), sentRefreshToken)
                     .doOnNext(this::saveRefreshToken)
                     .observeOn(AndroidSchedulers.mainThread())
                     .subscribe(refreshToken -> {
+                        runAll(refreshTracker.end());
                         if (listener != null) listener.onSuccess(refreshToken);
                     }, throwable -> {
-                        if (listener != null) listener.onError(throwable);
+                        runAll(refreshTracker.end());
+                        if (onFailure == null) {
+                            if (listener != null) listener.onError(throwable);
+                            return;
+                        }
+                        Runnable report = () -> onFailure.onRefreshFailed(throwable,
+                                !sentRefreshTokenStillStored(sentRefreshToken));
+                        if (refreshTracker.runWhenSettled(report)) {
+                            report.run();
+                        }
                     });
+        }
+    }
 
+    private static void runAll(java.util.List<Runnable> work) {
+        for (Runnable runnable : work) {
+            runnable.run();
+        }
+    }
+
+    private boolean sentRefreshTokenStillStored(String sentRefreshToken) {
+        try {
+            if (!hasSetupUser()) {
+                return false;
+            }
+            String stored = localDataManager.getAccountInfo().getRefreshToken();
+            return stored != null && stored.equals(sentRefreshToken);
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
@@ -674,7 +959,9 @@ public class QiscusCore {
      * @return true if already setup, false if not yet
      */
     public boolean hasSetupUser() {
-        return appServer != null && localDataManager.isLogged();
+        // setup assigns appServer before localDataManager; another thread can ask in between
+        LocalDataManager ldm = localDataManager;
+        return appServer != null && ldm != null && ldm.isLogged();
     }
 
     /**
@@ -1119,7 +1406,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager.setFcmToken(fcmToken);
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken(fcmToken);
+        }
     }
 
     /**
@@ -1136,7 +1426,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager.setFcmToken(token);
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken(token);
+        }
     }
 
     /**
@@ -1153,8 +1446,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager
-                .setFcmToken(token);
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken(token);
+        }
     }
 
 
@@ -1173,7 +1468,10 @@ public class QiscusCore {
                     }, throwable -> getErrorLogger().print("SetFCMToken", throwable));
         }
 
-        localDataManager.setFcmToken("");
+        // the token can be registered before setup (no local data yet)
+        if (localDataManager != null) {
+            localDataManager.setFcmToken("");
+        }
     }
 
     private void configureFcmToken() {
@@ -1616,9 +1914,35 @@ public class QiscusCore {
         }
 
 
+        private String getRealtimeTransport() {
+            return sharedPreferences.getString("realtime_transport", null);
+        }
+
+        private String getRealtimeUrl() {
+            return sharedPreferences.getString("realtime_url", null);
+        }
+
+        private void setRealtimeConfig(String transport, String url) {
+            sharedPreferences.edit()
+                    .putString("realtime_transport", transport)
+                    .putString("realtime_url", url)
+                    .apply();
+        }
+
         private void clearData() {
-            sharedPreferences.edit().clear().apply();
+            // the realtime transport belongs to the app id, not to the user: keep it
+            String transport = getRealtimeTransport();
+            String url = getRealtimeUrl();
+            SharedPreferences.Editor editor = sharedPreferences.edit().clear();
+            if (transport != null) {
+                editor.putString("realtime_transport", transport);
+            }
+            if (url != null) {
+                editor.putString("realtime_url", url);
+            }
+            editor.apply();
             setToken("");
+            setRefreshToken("");
         }
     }
 

@@ -31,7 +31,7 @@ import java.util.Date;
 
 final class QiscusDb {
     static final String DATABASE_NAME = "qiscus.db";
-    static final int DATABASE_VERSION = 19;
+    static final int DATABASE_VERSION = 20;
 
     abstract static class RoomTable {
         static final String TABLE_NAME = "rooms";
@@ -187,6 +187,7 @@ final class QiscusDb {
         static final String COLUMN_TYPE = "type";
         static final String COLUMN_PAYLOAD = "payload";
         static final String COLUMN_EXTRAS = "extras";
+        static final String COLUMN_USER_EXTRAS = "user_extras";
 
         static final String CREATE =
                 "CREATE TABLE " + TABLE_NAME + " (" +
@@ -204,7 +205,8 @@ final class QiscusDb {
                         COLUMN_HARD_DELETED + " INTEGER DEFAULT 0," +
                         COLUMN_TYPE + " TEXT," +
                         COLUMN_PAYLOAD + " TEXT, " +
-                        COLUMN_EXTRAS + " TEXT " +
+                        COLUMN_EXTRAS + " TEXT, " +
+                        COLUMN_USER_EXTRAS + " TEXT " +
                         " ); ";
 
         static ContentValues toContentValues(QMessage qiscusMessage) {
@@ -225,6 +227,8 @@ final class QiscusDb {
             values.put(COLUMN_PAYLOAD, qiscusMessage.getPayload());
             values.put(COLUMN_EXTRAS, qiscusMessage.getExtras() == null ? null :
                     qiscusMessage.getExtras().toString());
+            values.put(COLUMN_USER_EXTRAS, qiscusMessage.getSender().getExtras() == null ? null :
+                    qiscusMessage.getSender().getExtras().toString());
             return values;
         }
 
@@ -240,8 +244,10 @@ final class QiscusDb {
             qUser.setName(cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_SENDER)));
             qUser.setAvatarUrl(cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_SENDER_AVATAR)));
             try {
-                String extras = cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_EXTRAS));
-                qUser.setExtras(extras == null ? null : new JSONObject(extras));
+                // the sender's extras, not the message extras
+                int userExtrasIndex = cursor.getColumnIndex(COLUMN_USER_EXTRAS);
+                String userExtras = userExtrasIndex < 0 ? null : cursor.getString(userExtrasIndex);
+                qUser.setExtras(userExtras == null ? null : new JSONObject(userExtras));
             } catch (JSONException e) {
                 e.printStackTrace();
             }

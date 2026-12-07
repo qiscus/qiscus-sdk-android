@@ -101,6 +101,9 @@ public class QiscusResendCommentHelper {
 
         EventBus.getDefault().post(new QMessageResendEvent(qMessage));
 
+        // registered before subscribing: a send that fails right away (e.g. a refused reply)
+        // runs commentFail on the io thread, which must find and clear these entries
+        processingComment.add(qMessage.getUniqueId());
         Subscription subscription = qiscusCore.getApi().sendMessage(qMessage)
                 .doOnNext(this::commentSuccess)
                 .doOnError(throwable -> commentFail(throwable, qMessage))
@@ -111,8 +114,9 @@ public class QiscusResendCommentHelper {
                     EventBus.getDefault().post(new QMessageReceivedEvent(commentSend));
                 }, qiscusCore.getErrorLogger()::print);
 
-        pendingTask.put(qMessage.getUniqueId(), subscription);
-        processingComment.add(qMessage.getUniqueId());
+        if (!subscription.isUnsubscribed()) {
+            pendingTask.put(qMessage.getUniqueId(), subscription);
+        }
     }
 
     private void resendFile(QMessage qMessage) {
@@ -189,7 +193,10 @@ public class QiscusResendCommentHelper {
                 //if throwable from JSONException, e.g response from server not json as expected
                 (throwable instanceof JSONException) ||
                 // if attachment type
-                qMessage.isAttachment());
+                qMessage.isAttachment() ||
+                // fails the same way again (e.g. a reply to a system_event message): resending it
+                // every cycle would also block the other pending messages
+                !QiscusApi.isRetryable(throwable));
     }
 
     private void commentFail(Throwable throwable, QMessage qMessage) {
