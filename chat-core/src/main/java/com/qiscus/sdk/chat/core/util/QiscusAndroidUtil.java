@@ -20,6 +20,8 @@ import android.app.ActivityManager;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
+import android.util.Patterns;
+import android.webkit.URLUtil;
 
 import com.qiscus.sdk.chat.core.QiscusCore;
 import com.qiscus.sdk.chat.core.service.QiscusSyncTimer;
@@ -101,5 +103,13 @@ public final class QiscusAndroidUtil {
 
     public int compare(long x, long y) {
         return (x < y) ? -1 : ((x == y) ? 0 : 1);
+    }
+
+    /**
+     * @return true when the value is a well formed web url (used for the urls sent by /config)
+     */
+    public static boolean isValidUrl(String urlString) {
+        return urlString != null && URLUtil.isValidUrl(urlString)
+                && Patterns.WEB_URL.matcher(urlString).matches();
     }
 }

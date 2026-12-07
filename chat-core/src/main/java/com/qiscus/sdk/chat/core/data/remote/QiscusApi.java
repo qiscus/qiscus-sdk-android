@@ -125,9 +125,19 @@ public class QiscusApi {
     }
 
     public void reInitiateInstance() {
-        baseUrl = qiscusCore.getAppServer();
-        httpClient = buildHttpClient();
-        api = buildApi(baseUrl, httpClient);
+        String newBaseUrl = qiscusCore.getAppServer();
+        OkHttpClient newHttpClient = buildHttpClient();
+        Api newApi;
+        try {
+            newApi = buildApi(newBaseUrl, newHttpClient);
+        } catch (IllegalArgumentException e) {
+            // keep the previous client: a malformed base url must not crash the /config callback
+            qiscusCore.getErrorLogger().print(e);
+            return;
+        }
+        baseUrl = newBaseUrl;
+        httpClient = newHttpClient;
+        api = newApi;
     }
 
     private OkHttpClient buildHttpClient() {

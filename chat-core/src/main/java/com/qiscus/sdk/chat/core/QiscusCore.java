@@ -290,14 +290,16 @@ public class QiscusCore {
                         String newAppServer = !appConfig.getBaseURL().endsWith("/") ?
                                 appConfig.getBaseURL() + "/" : appConfig.getBaseURL();
 
-                        if (!oldAppServer.equals(newAppServer)) {
+                        if (!oldAppServer.equals(newAppServer)
+                                && QiscusAndroidUtil.isValidUrl(newAppServer)) {
                             appServer = newAppServer;
                         }
                     }
 
                     getApi().reInitiateInstance();
 
-                    if (!appConfig.getBrokerLBURL().isEmpty()) {
+                    if (!appConfig.getBrokerLBURL().isEmpty()
+                            && QiscusAndroidUtil.isValidUrl(appConfig.getBrokerLBURL())) {
                         this.baseURLLB = appConfig.getBrokerLBURL();
                         this.localDataManager.setURLLB(baseURLLB);
                     }
