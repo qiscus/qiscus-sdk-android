@@ -31,6 +31,7 @@ import androidx.core.util.Pair;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.qiscus.sdk.chat.core.BuildConfig;
 import com.qiscus.sdk.chat.core.QiscusCore;
 import com.qiscus.sdk.chat.core.data.model.QAccount;
@@ -296,6 +297,9 @@ public class QiscusApi {
                 && code == EXPIRED_TOKEN
                 && jsonObject.getString("message").equals(TOKEN_EXPIRED_MESSAGE)
         ) {
+            // the refresh token this call uses: a "refresh token invalid" answer only means the
+            // user must log in again when no parallel refresh replaced it meanwhile
+            final String usedRefreshToken = currentRefreshToken();
             qiscusCore.refreshToken(new QiscusCore.SetRefreshTokenListener() {
                 @Override
                 public void onSuccess(QiscusRefreshToken refreshToken) {
@@ -304,7 +308,15 @@ public class QiscusApi {
 
                 @Override
                 public void onError(Throwable throwable) {
-                    postRefreshTokenFailure(throwable);
+                    if (!(throwable instanceof HttpException)) {
+                        qiscusCore.getErrorLogger().print("RefreshToken", throwable);
+                    }
+                    String current = currentRefreshToken();
+                    boolean unchanged = current != null && current.equals(usedRefreshToken);
+                    QiscusRefreshTokenEvent event = refreshFailureEvent(throwable, unchanged);
+                    if (event != null) {
+                        EventBus.getDefault().post(event);
+                    }
                 }
             });
         } else {
@@ -312,27 +324,49 @@ public class QiscusApi {
         }
     }
 
-    private void postRefreshTokenFailure(Throwable throwable) {
+    @Nullable
+    private String currentRefreshToken() {
         try {
-            if (throwable instanceof HttpException) {
-                HttpException httpEx = (HttpException) throwable;
-                retrofit2.Response<?> response = httpEx.response();
-                if (response != null && response.errorBody() != null) {
-                    JSONObject jsonObject = new JSONObject(response.errorBody().string());
-                    String message = jsonObject.getJSONObject("error").getString("message");
-                    int status = jsonObject.getInt("status");
+            return qiscusCore.hasSetupUser() ? qiscusCore.getRefreshToken() : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
 
-                    if (!(status == 401 && "refresh token invalid".equals(message))) {
-                        // need to relogin
-                        EventBus.getDefault().post(new QiscusRefreshTokenEvent(401, "Unauthorized"));
-                    }
-                } else {
-                    EventBus.getDefault().post(new QiscusRefreshTokenEvent(httpEx.code(), "Unauthorized"));
+    /**
+     * Event for a failed automatic refresh of an expired token, or null when the app must not be
+     * told (a parallel refresh already replaced the refresh token, so this answer is stale).
+     * <ul>
+     * <li>401 "refresh token invalid" with the refresh token unchanged: 401 "Unauthorized"
+     * ({@link QiscusRefreshTokenEvent#isUnauthorized()}), the user must log in again.</li>
+     * <li>any other HTTP error: "Unauthorized" with the answer's status (401 for a JSON body).</li>
+     * <li>no HTTP answer (network): 403 "Unauthorized. Token is expired"
+     * ({@link QiscusRefreshTokenEvent#isTokenExpired()}), as before auto refresh.</li>
+     * </ul>
+     */
+    @Nullable
+    static QiscusRefreshTokenEvent refreshFailureEvent(Throwable throwable, boolean refreshTokenUnchanged) {
+        if (!(throwable instanceof HttpException)) {
+            return new QiscusRefreshTokenEvent(EXPIRED_TOKEN, TOKEN_EXPIRED_MESSAGE);
+        }
+        HttpException httpEx = (HttpException) throwable;
+        try {
+            retrofit2.Response<?> response = httpEx.response();
+            if (response != null && response.errorBody() != null) {
+                // Gson, not org.json: same parsing on the JVM unit tests
+                JsonObject jsonObject = JsonParser.parseString(response.errorBody().string()).getAsJsonObject();
+                String message = jsonObject.getAsJsonObject("error").get("message").getAsString();
+                int status = jsonObject.get("status").getAsInt();
+                if (status == UNAUTHORIZED && "refresh token invalid".equals(message)) {
+                    return refreshTokenUnchanged
+                            ? new QiscusRefreshTokenEvent(UNAUTHORIZED, UNAUTHORIZED_MESSAGE) : null;
                 }
+                // need to relogin
+                return new QiscusRefreshTokenEvent(UNAUTHORIZED, UNAUTHORIZED_MESSAGE);
             }
+            return new QiscusRefreshTokenEvent(httpEx.code(), UNAUTHORIZED_MESSAGE);
         } catch (Exception e) {
-            qiscusCore.getErrorLogger().print(e);
-            EventBus.getDefault().post(new QiscusRefreshTokenEvent(403, "Unauthorized"));
+            return new QiscusRefreshTokenEvent(EXPIRED_TOKEN, UNAUTHORIZED_MESSAGE);
         }
     }
 
