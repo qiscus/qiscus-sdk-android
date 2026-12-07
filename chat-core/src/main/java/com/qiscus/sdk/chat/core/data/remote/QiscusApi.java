@@ -663,6 +663,8 @@ public class QiscusApi {
                         }
                     }
 
+                    qMessage.setSender(qUser);
+
                     qiscusCore.getLogger().print("Sent Comment...");
                     return qMessage;
                 })
@@ -747,6 +749,8 @@ public class QiscusApi {
                             e.printStackTrace();
                         }
                     }
+
+                    message.setSender(qUser);
 
                     qiscusCore.getLogger().print("Sent Comment...");
                     return message;
