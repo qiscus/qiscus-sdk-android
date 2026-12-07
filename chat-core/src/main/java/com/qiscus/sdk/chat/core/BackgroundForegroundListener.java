@@ -29,10 +29,11 @@ public class BackgroundForegroundListener implements DefaultLifecycleObserver {
         if (!qiscusCore.getAndroidUtil().isMyServiceRunning() && !qiscusCore.isSyncServiceDisabledManually()) {
             qiscusCore.getQiscusMediator().getSyncTimer().startSchedule();
         }
-        // Phoenix apps: catch a transport change missed while in the background (throttled,
-        // nothing happens for apps configured on "mqtt")
+        // Phoenix apps: catch a transport change missed while in the background; also any app
+        // whose last /config failed (throttled; nothing happens for apps configured on "mqtt")
         if (qiscusCore.hasSetupUser()
-                && qiscusCore.getRealtimeTransportMode() != RealtimeTransportMode.MQTT) {
+                && (qiscusCore.getRealtimeTransportMode() != RealtimeTransportMode.MQTT
+                || qiscusCore.isRealtimeConfigStale())) {
             qiscusCore.getPusherApi().onAppForeground();
         }
     }

@@ -130,6 +130,8 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
     private volatile boolean mqttReceivingUntilPhoenixJoins;
     private volatile long lastFallbackRetryMs;
     private volatile int fallbackRetries;
+    // comments received on a realtime transport outside "mqtt" mode, see handleMessage
+    private final RecentIds recentRealtimeComments = new RecentIds(256);
     private static final long REALTIME_CONFIG_REFRESH_MIN_MS = 5 * 60 * 1000L;
     private static final long MQTT_COMPANION_RETRY_MS = 5 * 60 * 1000L;
 
@@ -1425,6 +1427,10 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
             if (qMessage == null) {
                 return;
             }
+            if (currentMode() != RealtimeTransportMode.MQTT
+                    && !recentRealtimeComments.add(qMessage.getUniqueId())) {
+                return; // "both": the same comment arrived on MQTT and on Phoenix
+            }
             handleReceivedComment(qMessage);
         } else if (topic.equals(qAccount.getToken() + "/update")
                 || (topic.startsWith(qiscusCore.getAppId()) && topic.endsWith("/update"))) {
@@ -1691,26 +1697,35 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
         }
         scheduledUserStatus = qiscusCore.getTaskExecutor()
                 .scheduleWithFixedDelay(() -> {
-                    if (qiscusCore.hasSetupUser()) {
-                        if (qiscusCore.isOnForeground()) {
-                            qiscusCore.getQiscusResendCommentHelper().tryResendPendingComment();
-                        }
-                        retryMqttCompanionIfDue();
-                        // "both" fell back to MQTT: look again (growing interval) whether Phoenix works now
-                        retryPhoenixAfterFallbackIfDue();
-                        if (isMqttConnected()) {
+                    // an exception would cancel the fixed-delay task for good
+                    try {
+                        if (qiscusCore.hasSetupUser()) {
                             if (qiscusCore.isOnForeground()) {
-                                setOfflineCounter = 0;
-                                publishOnlinePresence(true);
-                            } else {
-                                if (setOfflineCounter <= 2) {
-                                    publishOnlinePresence(false);
-                                    setOfflineCounter++;
+                                qiscusCore.getQiscusResendCommentHelper().tryResendPendingComment();
+                            }
+                            retryMqttCompanionIfDue();
+                            if (qiscusCore.isRealtimeConfigStale()) {
+                                // the last /config failed: try again (throttled)
+                                refreshRealtimeConfigIfDue("last config failed", false);
+                            }
+                            // "both" fell back to MQTT: look again (growing interval) whether Phoenix works now
+                            retryPhoenixAfterFallbackIfDue();
+                            if (isMqttConnected()) {
+                                if (qiscusCore.isOnForeground()) {
+                                    setOfflineCounter = 0;
+                                    publishOnlinePresence(true);
+                                } else {
+                                    if (setOfflineCounter <= 2) {
+                                        publishOnlinePresence(false);
+                                        setOfflineCounter++;
+                                    }
                                 }
                             }
+                        } else {
+                            stopUserStatus();
                         }
-                    } else {
-                        stopUserStatus();
+                    } catch (Exception e) {
+                        qiscusCore.getErrorLogger().print(e);
                     }
                 }, 0, 10, TimeUnit.SECONDS);
     }
@@ -1735,7 +1750,7 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
      */
     private void stopUserStatusUnlessPhoenixContinues() {
         if (!released && currentMode() == RealtimeTransportMode.PHOENIX && phoenixClient != null) {
-            if (scheduledUserStatus == null || scheduledUserStatus.isCancelled()) {
+            if (scheduledUserStatus == null || scheduledUserStatus.isDone()) {
                 scheduleUserStatus();
             }
             return;
@@ -1800,8 +1815,9 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
                 disconnectMqtt();
             } else if (isMqttConnected()) {
                 // "both": MQTT keeps its receiving topics until Phoenix's user:me joined, so a
-                // Phoenix that fails again (e.g. websockets blocked) leaves no gap. A comment that
-                // arrives twice in the overlap is dropped by handleComment (same unique id).
+                // Phoenix that fails again (e.g. websockets blocked) leaves no gap. A new comment
+                // that arrives on both in the overlap is dropped by handleMessage (recent unique
+                // ids); updates and notifications may still arrive twice.
                 mqttReceivingUntilPhoenixJoins = true;
             }
         }
@@ -2069,18 +2085,32 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
         if (released || !qiscusCore.hasSetupUser()) {
             return;
         }
-        if (!force && qiscusCore.getRealtimeTransportMode() == RealtimeTransportMode.MQTT) {
-            return;
-        }
         long now = System.currentTimeMillis();
         synchronized (this) {
-            if (!force && now - lastRealtimeConfigRefreshMs < REALTIME_CONFIG_REFRESH_MIN_MS) {
+            if (!isRealtimeConfigRefreshDue(qiscusCore.getRealtimeTransportMode(), force,
+                    qiscusCore.isRealtimeConfigStale(), now, lastRealtimeConfigRefreshMs)) {
                 return;
             }
             lastRealtimeConfigRefreshMs = now;
         }
         qiscusCore.getLogger().print(TAG, "Reloading realtime config: " + reason);
         qiscusCore.reloadRealtimeConfig(() -> QiscusAndroidUtil.runOnUIThread(() -> reconcileTransport(false)));
+    }
+
+    /**
+     * Apps configured on "mqtt" are only reloaded when forced or while the last /config failed
+     * (the "mqtt" may then be a default, not the app's setting); otherwise at most once per
+     * {@link #REALTIME_CONFIG_REFRESH_MIN_MS} unless forced.
+     */
+    static boolean isRealtimeConfigRefreshDue(RealtimeTransportMode configured, boolean force,
+                                              boolean configStale, long now, long lastRefreshMs) {
+        if (force) {
+            return true;
+        }
+        if (configured == RealtimeTransportMode.MQTT && !configStale) {
+            return false;
+        }
+        return now - lastRefreshMs >= REALTIME_CONFIG_REFRESH_MIN_MS;
     }
 
     /** App came to the foreground (BackgroundForegroundListener). */
@@ -2239,7 +2269,7 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
             QiscusAndroidUtil.runOnUIThread(() -> EventBus.getDefault().post(
                     connected ? QiscusMqttStatusEvent.CONNECTED : QiscusMqttStatusEvent.DISCONNECTED));
             if (connected && currentMode().receivesOnPhoenix()
-                    && (scheduledUserStatus == null || scheduledUserStatus.isCancelled())) {
+                    && (scheduledUserStatus == null || scheduledUserStatus.isDone())) {
                 // the 10 s loop: pending comment resend when there is no MQTT ("phoenix"), and the
                 // MQTT companion retry / config refresh ("both")
                 scheduleUserStatus();

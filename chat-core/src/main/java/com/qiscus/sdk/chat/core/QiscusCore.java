@@ -119,6 +119,9 @@ public class QiscusCore {
     // Phoenix realtime gateway, from /config (per app id)
     private volatile String realtimeTransport = "mqtt";
     private volatile String realtimeUrl = "";
+    // true while the last /config of this setup failed: the transport in use is the remembered one
+    // (or mqtt), so a later reload must still be allowed for apps that look like "mqtt"
+    private volatile boolean realtimeConfigStale;
     private final AtomicBoolean realtimeReloadInFlight = new AtomicBoolean();
     private volatile Runnable pendingRealtimeReload;
     private static final int RELOAD_CONFIG_MAX_ATTEMPTS = 3;
@@ -261,6 +264,7 @@ public class QiscusCore {
         paswordMQTT = "";
         realtimeTransport = "mqtt";
         realtimeUrl = "";
+        realtimeConfigStale = false;
 
         appServer = !serverBaseUrl.endsWith("/") ? serverBaseUrl + "/" : serverBaseUrl;
 
@@ -269,6 +273,11 @@ public class QiscusCore {
         appHandler = new Handler(getApps().getApplicationContext().getMainLooper());
         taskExecutor = new ScheduledThreadPoolExecutor(5);
         localDataManager = new LocalDataManager(localPrefKey);
+        // until /config answers, use the transport this app id was on last time: an app on
+        // "phoenix" has no usable MQTT broker, so a failed cold start /config must not fall back
+        // to MQTT for the whole process
+        realtimeTransport = storedRealtimeTransport(localDataManager.getRealtimeTransport());
+        realtimeUrl = storedRealtimeUrl(localDataManager.getRealtimeUrl());
         setUserBuilder = new SetUserBuilder();
         dataStore = new QiscusDataBaseHelper(this, localPrefKey);
         qiscusMediator = new QiscusMediator();
@@ -364,6 +373,7 @@ public class QiscusCore {
                     ProcessLifecycleOwner.get().getLifecycle().addObserver(qiscusMediator.getActivityCallback());
 
                 }, throwable -> {
+                    realtimeConfigStale = true;
                     if (getPusherApi().isConnected()) {
                         getPusherApi().disconnect();
                     }
@@ -412,6 +422,8 @@ public class QiscusCore {
                 appConfig.getEnableRealtime(), configured, appConfig.getRealtimeUrl());
         realtimeTransport = appConfig.getRealtimeTransport() == null ? "mqtt" : appConfig.getRealtimeTransport();
         realtimeUrl = appConfig.getRealtimeUrl() == null ? "" : appConfig.getRealtimeUrl();
+        realtimeConfigStale = false;
+        localDataManager.setRealtimeConfig(realtimeTransport, realtimeUrl);
         getPusherApi().onRealtimeConfigChanged();
     }
 
@@ -502,6 +514,25 @@ public class QiscusCore {
      */
     public String getRealtimeUrl() {
         return realtimeUrl;
+    }
+
+    /**
+     * @return true while the last /config of this setup failed (the transport in use is the one
+     * remembered from an earlier run, or mqtt)
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public boolean isRealtimeConfigStale() {
+        return realtimeConfigStale;
+    }
+
+    /** A stored realtime_transport value: mqtt, both or phoenix (mqtt for anything else). */
+    static String storedRealtimeTransport(String stored) {
+        return RealtimeTransportMode.fromConfig(stored).name().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** A stored realtime_url value: the wss:// url, or "" when it is missing or not wss://. */
+    static String storedRealtimeUrl(String stored) {
+        return RealtimeTransportMode.isValidRealtimeUrl(stored) ? stored.trim() : "";
     }
 
     public long getNetworkConnectionInterval(){
@@ -1812,8 +1843,33 @@ public class QiscusCore {
         }
 
 
+        private String getRealtimeTransport() {
+            return sharedPreferences.getString("realtime_transport", null);
+        }
+
+        private String getRealtimeUrl() {
+            return sharedPreferences.getString("realtime_url", null);
+        }
+
+        private void setRealtimeConfig(String transport, String url) {
+            sharedPreferences.edit()
+                    .putString("realtime_transport", transport)
+                    .putString("realtime_url", url)
+                    .apply();
+        }
+
         private void clearData() {
-            sharedPreferences.edit().clear().apply();
+            // the realtime transport belongs to the app id, not to the user: keep it
+            String transport = getRealtimeTransport();
+            String url = getRealtimeUrl();
+            SharedPreferences.Editor editor = sharedPreferences.edit().clear();
+            if (transport != null) {
+                editor.putString("realtime_transport", transport);
+            }
+            if (url != null) {
+                editor.putString("realtime_url", url);
+            }
+            editor.apply();
             setToken("");
             setRefreshToken("");
         }
