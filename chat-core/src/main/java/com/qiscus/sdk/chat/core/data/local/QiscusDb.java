@@ -245,7 +245,8 @@ final class QiscusDb {
             qUser.setAvatarUrl(cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_SENDER_AVATAR)));
             try {
                 // the sender's extras, not the message extras
-                String userExtras = cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_USER_EXTRAS));
+                int userExtrasIndex = cursor.getColumnIndex(COLUMN_USER_EXTRAS);
+                String userExtras = userExtrasIndex < 0 ? null : cursor.getString(userExtrasIndex);
                 qUser.setExtras(userExtras == null ? null : new JSONObject(userExtras));
             } catch (JSONException e) {
                 e.printStackTrace();

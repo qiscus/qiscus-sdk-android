@@ -256,6 +256,11 @@ public class QiscusCore {
 
         appInstance = application;
         appId = qiscusAppId;
+        // another server or app id: credentials and transport of the previous setup do not apply
+        usernameMQTT = "";
+        paswordMQTT = "";
+        realtimeTransport = "mqtt";
+        realtimeUrl = "";
 
         appServer = !serverBaseUrl.endsWith("/") ? serverBaseUrl + "/" : serverBaseUrl;
 
@@ -387,6 +392,9 @@ public class QiscusCore {
             if (!oldMqttBrokerUrl.equals(newMqttBrokerUrl)) {
                 this.mqttBrokerUrl = newMqttBrokerUrl;
                 setCacheMqttBrokerUrl(newMqttBrokerUrl, false);
+                // the credentials belong to the broker: fetch them again for the new one
+                setUserNameMQTT("");
+                setPasswordMQTT("");
             } else {
                 setCacheMqttBrokerUrl(mqttBrokerUrl, false);
             }
@@ -700,10 +708,15 @@ public class QiscusCore {
         account.setToken(newToken.getToken());
         account.setRefreshToken(newToken.getRefreshToken());
         account.setTokenExpiresAt(newToken.getTokenExpiresAt());
+
+        // the realtime topics contain the token: leave the old ones (the pusher still knows the
+        // token it subscribed with) only now that the refresh succeeded, so a failed refresh
+        // keeps realtime as it was
+        getPusherApi().unsubsribeCommentAndNotification();
         getLocalDataManager()
                 .saveAccountInfo(account);
 
-        // the realtime topics contain the token; listen on the new one, then catch up
+        // listen on the new token, then catch up
         getPusherApi().subsribeCommentAndNotification();
 
         QiscusAndroidUtil.runOnBackgroundThread(() -> {
@@ -740,8 +753,6 @@ public class QiscusCore {
 
     public void refreshToken(SetRefreshTokenListener listener) {
         if (hasSetupUser()) {
-            getPusherApi().unsubsribeCommentAndNotification();
-
             QAccount account = localDataManager.getAccountInfo();
             qiscusMediator.getApi().refreshToken(account.getId(), account.getRefreshToken())
                     .doOnNext(this::saveRefreshToken)

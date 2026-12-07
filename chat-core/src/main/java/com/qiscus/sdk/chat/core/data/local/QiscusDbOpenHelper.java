@@ -18,6 +18,7 @@ package com.qiscus.sdk.chat.core.data.local;
 
 import android.content.Context;
 import android.content.res.AssetManager;
+import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.text.TextUtils;
@@ -97,6 +98,7 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
     public void onOpen(SQLiteDatabase db) {
         super.onOpen(db);
         Log.d(TAG, "Opening database.. ");
+        ensureCommentUserExtrasColumn(db);
     }
 
     @Override
@@ -123,6 +125,35 @@ class QiscusDbOpenHelper extends SQLiteOpenHelper {
 
         } catch (Exception e) {
             Log.d(TAG, "Exception running upgrade scripts : " + e.getMessage());
+        }
+    }
+
+    /**
+     * onUpgrade swallows a failed migration script, which leaves the database on the new version
+     * without the column; add it here so comment reads and writes keep working.
+     */
+    private void ensureCommentUserExtrasColumn(SQLiteDatabase db) {
+        if (db.isReadOnly()) {
+            return;
+        }
+        Cursor cursor = null;
+        try {
+            cursor = db.rawQuery("PRAGMA table_info(" + QiscusDb.CommentTable.TABLE_NAME + ")", null);
+            while (cursor.moveToNext()) {
+                if (QiscusDb.CommentTable.COLUMN_USER_EXTRAS.equals(cursor.getString(cursor.getColumnIndexOrThrow("name")))) {
+                    return;
+                }
+            }
+            cursor.close();
+            cursor = null;
+            db.execSQL("ALTER TABLE " + QiscusDb.CommentTable.TABLE_NAME + " ADD COLUMN "
+                    + QiscusDb.CommentTable.COLUMN_USER_EXTRAS + " TEXT");
+        } catch (RuntimeException e) {
+            Log.d(TAG, "Failed to check comments.user_extras : " + e.getMessage());
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
         }
     }
 

@@ -186,17 +186,23 @@ public class QiscusApi {
     }
 
     /**
-     * Retries a request that timed out or could not connect, up to {@link #RTO_MAX_TRIES} tries in
-     * total with exponential backoff (500 ms, 1 s). Any other failure is thrown straight away.
+     * Retries a request that could not connect, or a GET that timed out, up to
+     * {@link #RTO_MAX_TRIES} tries in total with exponential backoff (500 ms, 1 s). Any other
+     * failure is thrown straight away. A non-GET request that timed out may already have reached
+     * the server (post comment, create room), so it is not sent again.
      */
     private Response rtoInterceptor(Interceptor.Chain chain) throws IOException {
-        Request request = createNewBuilder(chain).build();
+        // headersInterceptor ran before this one: the request already carries the headers
+        Request request = chain.request();
         String requestKey = request.method() + "_" + request.url().encodedPath();
         int tryCount = 0;
         while (true) {
             try {
                 return chain.proceed(request);
             } catch (SocketTimeoutException | ConnectException e) {
+                if (e instanceof SocketTimeoutException && !"GET".equals(request.method())) {
+                    throw e;
+                }
                 tryCount++;
                 qiscusCore.getLogger().print("RTOCheck", "Request failed: " + requestKey
                         + " | try " + tryCount + "/" + RTO_MAX_TRIES
@@ -878,7 +884,28 @@ public class QiscusApi {
     }
 
     /**
-     * Retries the source up to 2 more times (3 tries in total), waiting 1 s then 2 s.
+     * A client error (4xx, expired token, a reply that is refused locally) fails the same way
+     * again: only network errors and server errors are worth another upload/download.
+     */
+    static boolean isRetryable(Throwable throwable) {
+        if (throwable instanceof Error) {
+            return false; // e.g. "can't reply on system_event type"
+        }
+        if (throwable instanceof HttpException) {
+            int code = ((HttpException) throwable).code();
+            return code < 400 || code >= 500;
+        }
+        String message = throwable.getMessage();
+        if (message != null && (message.startsWith("TOKEN_EXPIRED: ") || message.startsWith("HTTP 4")
+                || message.startsWith("HTTP Error 4"))) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Retries the source up to 2 more times (3 tries in total), waiting 1 s then 2 s, unless the
+     * error is not retryable (see {@link #isRetryable(Throwable)}).
      */
     private <T> Observable<T> withRetry(String tag, Observable<T> source, @Nullable Runnable onRetry) {
         return source.retryWhen(errors -> errors
@@ -886,7 +913,7 @@ public class QiscusApi {
                 .flatMap(pair -> {
                     Throwable throwable = pair.first;
                     int retryCount = pair.second;
-                    if (retryCount < 3) {
+                    if (retryCount < 3 && isRetryable(throwable)) {
                         qiscusCore.getErrorLogger().print(tag,
                                 "Retry " + retryCount + " after " + retryCount + " s: " + throwable.getMessage());
                         if (onRetry != null) {

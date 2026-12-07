@@ -59,13 +59,41 @@ public final class ExecutorPhoenixScheduler implements PhoenixScheduler {
         }
     }
 
+    /** Loop hops before the threads stop; see {@link #shutdown()}. */
+    static final int SHUTDOWN_DRAIN_HOPS = 3;
+
     /**
-     * Stops both threads (V3: the owning QiscusPusherApi was replaced by a new setup). Tasks
-     * posted afterwards are dropped.
+     * Stops both threads once the work already posted has run (V3: the owning QiscusPusherApi
+     * was replaced by a new setup). A disconnect posts its socket close one or two loop hops
+     * later (client -> socket), so the stop itself is posted a few hops deep: tasks queued before
+     * it, and the tasks those post, still run (the websocket is closed), while delayed tasks
+     * (heartbeats, reconnects) are dropped.
      */
     public void shutdown() {
-        loop.shutdownNow();
-        io.shutdownNow();
+        postShutdown(SHUTDOWN_DRAIN_HOPS);
+    }
+
+    private void postShutdown(final int hopsLeft) {
+        try {
+            loop.execute(() -> {
+                if (hopsLeft > 1) {
+                    postShutdown(hopsLeft - 1);
+                } else {
+                    loop.shutdownNow();
+                    io.shutdownNow();
+                }
+            });
+        } catch (RuntimeException e) {
+            // already shutting down
+            loop.shutdownNow();
+            io.shutdownNow();
+        }
+    }
+
+    /** For tests: true once both threads have stopped. */
+    boolean awaitTermination(long timeoutMs) throws InterruptedException {
+        return loop.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)
+                && io.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
     }
 
     /** Class name only: a message could carry a url with a token. Goes to logcat on Android. */

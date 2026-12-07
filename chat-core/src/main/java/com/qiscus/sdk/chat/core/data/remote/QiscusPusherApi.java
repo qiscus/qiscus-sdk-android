@@ -443,7 +443,9 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
         if (mode.receivesOnPhoenix()) {
             startPhoenix();
         }
-        if (mode.usesMqtt()) {
+        // "both": the sync timer calls this while Phoenix is down; a live MQTT client must not be
+        // connected again (paho ignores it and the connecting flag would stay set)
+        if (mode.usesMqtt() && !isMqttConnected()) {
             connectMqtt();
         }
     }
@@ -482,6 +484,18 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
     static void cacheMqttCredentials(QiscusCore qiscusCore, QiscusMQTT qiscusMQTT) {
         qiscusCore.setUserNameMQTT(qiscusMQTT.getUsernameMQTT() == null ? "" : qiscusMQTT.getUsernameMQTT());
         qiscusCore.setPasswordMQTT(qiscusMQTT.getPasswordMQTT() == null ? "" : qiscusMQTT.getPasswordMQTT());
+    }
+
+    /**
+     * @return true when the broker refused the credentials
+     */
+    static boolean isAuthFailure(Throwable exception) {
+        if (!(exception instanceof MqttException)) {
+            return false;
+        }
+        int reason = ((MqttException) exception).getReasonCode();
+        return reason == MqttException.REASON_CODE_FAILED_AUTHENTICATION
+                || reason == MqttException.REASON_CODE_NOT_AUTHORIZED;
     }
 
     /**
@@ -1613,6 +1627,11 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
         if (ignoreMqttCallback()) {
             return;
         }
+        if (isAuthFailure(exception)) {
+            // rotated broker password or another broker: fetch the credentials again next time
+            qiscusCore.setUserNameMQTT("");
+            qiscusCore.setPasswordMQTT("");
+        }
         if (reconnectCounter == 0) {
             getMqttBrokerUrlFromLB();
         }else if (reconnectCounter >= 3){
@@ -1651,6 +1670,11 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
     public void onUserEvent(QiscusUserEvent userEvent) {
         switch (userEvent) {
             case LOGOUT:
+                // QiscusUserEvent is global: with several app ids another QiscusCore may have
+                // logged out. Our own clearData() has already removed the user when this arrives.
+                if (qiscusCore.hasSetupUser()) {
+                    break;
+                }
                 activeRooms.clear();
                 disconnect();
                 break;
@@ -1697,7 +1721,7 @@ public class QiscusPusherApi implements MqttCallbackExtended, IMqttActionListene
      * broker, nor switch realtime off after 3 failures: that would also stop Phoenix.
      */
     private boolean ignoreMqttCallback() {
-        if (currentMode().usesMqtt()) {
+        if (!released && currentMode().usesMqtt()) {
             return false;
         }
         connecting = false;

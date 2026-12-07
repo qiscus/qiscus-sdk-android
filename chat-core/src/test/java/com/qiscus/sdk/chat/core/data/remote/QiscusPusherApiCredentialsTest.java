@@ -4,11 +4,13 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import com.qiscus.sdk.chat.core.QiscusCore;
 import com.qiscus.sdk.chat.core.data.model.QiscusMQTT;
 
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.junit.Test;
 
 public class QiscusPusherApiCredentialsTest {
@@ -79,5 +81,14 @@ public class QiscusPusherApiCredentialsTest {
 
         assertFalse(text.contains("user-a"));
         assertFalse(text.contains("secret-a"));
+    }
+
+    @Test
+    public void onlyRefusedCredentialsCountAsAuthFailure() {
+        assertTrue(QiscusPusherApi.isAuthFailure(new MqttException(MqttException.REASON_CODE_FAILED_AUTHENTICATION)));
+        assertTrue(QiscusPusherApi.isAuthFailure(new MqttException(MqttException.REASON_CODE_NOT_AUTHORIZED)));
+        assertFalse(QiscusPusherApi.isAuthFailure(new MqttException(MqttException.REASON_CODE_SERVER_CONNECT_ERROR)));
+        assertFalse(QiscusPusherApi.isAuthFailure(new RuntimeException("timeout")));
+        assertFalse(QiscusPusherApi.isAuthFailure(null));
     }
 }
