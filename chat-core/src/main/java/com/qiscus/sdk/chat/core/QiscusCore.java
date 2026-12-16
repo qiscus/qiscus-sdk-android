@@ -41,6 +41,7 @@ import com.qiscus.sdk.chat.core.data.local.QiscusEventCache;
 import com.qiscus.sdk.chat.core.data.model.QiscusAccount;
 import com.qiscus.sdk.chat.core.data.model.QiscusAppConfig;
 import com.qiscus.sdk.chat.core.data.model.QiscusCoreChatConfig;
+import com.qiscus.sdk.chat.core.data.model.QiscusMQTT;
 import com.qiscus.sdk.chat.core.data.model.QiscusRefreshToken;
 import com.qiscus.sdk.chat.core.data.remote.QiscusApi;
 import com.qiscus.sdk.chat.core.data.remote.QiscusPusherApi;
@@ -760,6 +761,7 @@ public class QiscusCore {
      */
     public static void setUserNameMQTT(String userNameMQTT) {
          appComponent.setUsernameMQTT(userNameMQTT);
+         appComponent.setMqttLoginFromApp();
     }
 
     /**
@@ -768,6 +770,7 @@ public class QiscusCore {
      */
     public static void setPasswordMQTT(String passwordMQTT) {
         appComponent.setPaswwordMQTT(passwordMQTT);
+        appComponent.setMqttLoginFromApp();
     }
 
     /**
@@ -777,6 +780,90 @@ public class QiscusCore {
      */
     public static String getPasswordMQTT() {
         return appComponent.getPasswordMQTT();
+    }
+
+    /**
+     * The user's MQTT topic id from mqtt_config (realtime_id): the user topics are
+     * {@code <realtime_id>/c}, {@code /n} and {@code /update} instead of {@code <token>/...}.
+     * Empty when the server sends none (mode "old"): the user topics keep the token.
+     *
+     * @return Current realtime id, or empty
+     */
+    public static String getRealtimeIdMQTT() {
+        return appComponent.getRealtimeIdMQTT();
+    }
+
+    /**
+     * Sets the user's MQTT topic id (realtime_id). Only the SDK sets it, together with the
+     * mqtt_config login it came with.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static void setRealtimeIdMQTT(String realtimeIdMQTT) {
+        appComponent.setRealtimeIdMQTT(realtimeIdMQTT);
+    }
+
+    // the user token and the per-user MQTT login change together under this lock
+    private static final Object MQTT_LOGIN_LOCK = new Object();
+
+    /**
+     * The MQTT login (username, password, realtime_id) read together.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static QiscusMQTT getMqttLogin() {
+        return appComponent.getMqttLogin();
+    }
+
+    /**
+     * Stores the mqtt_config login of a shared account (no realtime_id, mode "old"). Not tied to
+     * a user token, so it is stored as the answer arrives, as before.
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static void storeSharedMqttConfigLogin(QiscusMQTT mqtt) {
+        appComponent.setMqttConfigLogin(mqtt.getUsernameMQTT(), mqtt.getPasswordMQTT(), "");
+    }
+
+    /**
+     * Stores a per-user mqtt_config login (it has a realtime_id) only while the user token is still
+     * the one mqtt_config was asked with: an answer for an older token would log in and subscribe
+     * with a login and realtime_id the broker no longer accepts.
+     *
+     * @return false when the token changed meanwhile (nothing stored)
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static boolean storePerUserMqttConfigLogin(QiscusMQTT mqtt, String requestToken) {
+        synchronized (MQTT_LOGIN_LOCK) {
+            if (!hasSetupUser() || requestToken == null || !requestToken.equals(getToken())) {
+                return false;
+            }
+            appComponent.setMqttConfigLogin(mqtt.getUsernameMQTT(), mqtt.getPasswordMQTT(),
+                    mqtt.getRealtimeId());
+            return true;
+        }
+    }
+
+    /**
+     * Forgets an MQTT login that belongs to one user token (mqtt_config sent a realtime_id), so the
+     * next connect asks mqtt_config again: after the token changes the broker refuses the old login
+     * and realtime_id changes too. A login without realtime_id (mode "old": the app's shared
+     * account, or one the app set itself) is kept, as before.
+     *
+     * @return true when a per-user login was forgotten
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static boolean clearPerUserMqttLogin() {
+        return appComponent != null && appComponent.clearMqttConfigLogin(true);
+    }
+
+    /**
+     * The broker refused the login: forgets it when it came from mqtt_config (per-user, or the
+     * shared account of mode "old", which may have been rotated or switched to mode "new"), so the
+     * next connect asks mqtt_config again. A login the app set itself is kept.
+     *
+     * @return true when a login was forgotten
+     */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    public static boolean clearRefusedMqttLogin() {
+        return appComponent != null && appComponent.clearMqttConfigLogin(false);
     }
 
     /**
@@ -1457,6 +1544,7 @@ public class QiscusCore {
     public static void clearData(){
         QiscusCore.setUserNameMQTT("");
         QiscusCore.setPasswordMQTT("");
+        QiscusCore.setRealtimeIdMQTT("");
         if (BuildVersionUtil.isOreoOrHigher()) {
             JobScheduler jobScheduler = (JobScheduler) appComponent.getApplication()
                     .getSystemService(Context.JOB_SCHEDULER_SERVICE);
@@ -1632,7 +1720,19 @@ public class QiscusCore {
                 e.printStackTrace();
             }
 
-            setToken(qiscusAccount.getToken());
+            synchronized (MQTT_LOGIN_LOCK) {
+                String oldToken = getToken();
+                String newToken = qiscusAccount.getToken();
+                setToken(newToken);
+                // also from "" (login after logout): a late answer for the previous user's
+                // token may have stored that user's login while it was logging out
+                if (newToken != null && !newToken.equals(oldToken)) {
+                    // a new user token (login, refresh): its MQTT login and realtime_id are new
+                    // too. Cleared after setToken, so a mqtt_config answer for the old token that
+                    // lands meanwhile is either refused (token changed) or cleared here.
+                    clearPerUserMqttLogin();
+                }
+            }
             setRefreshToken(qiscusAccount.getRefreshToken());
         }
 

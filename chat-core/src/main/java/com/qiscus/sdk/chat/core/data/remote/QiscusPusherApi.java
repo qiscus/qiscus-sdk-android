@@ -76,6 +76,7 @@ import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import rx.Observable;
 import rx.android.schedulers.AndroidSchedulers;
@@ -123,6 +124,13 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
     private volatile boolean phoenixFailed;
     private volatile boolean mqttStarted;
     private volatile boolean resubscribeRoomsOnMqtt;
+    // the id in the user topics (<id>/c, /n, /update) this client subscribed: what arrives on them
+    // and what to unsubscribe, also after realtime_id or the token changed; null when none
+    private volatile String subscribedUserTopicId;
+    // the MQTT connection logged in with a per-user login from mqtt_config (it sent a realtime_id)
+    private final AtomicBoolean mqttLoginPerUser = new AtomicBoolean(false);
+    // realtime_id of the login this client connected with ("" = token topics)
+    private volatile String connectionRealtimeId = "";
     // the gateway binds user:me to the hash of the user token the socket token was signed for
     private volatile String phoenixClientToken;
     private volatile long lastRealtimeConfigRefreshMs;
@@ -438,11 +446,14 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
 
     private void connectMqtt() {
 
-        String username = QiscusCore.getUserNameMQTT();
-        String password = QiscusCore.getPasswordMQTT();
+        QiscusMQTT login = QiscusCore.getMqttLogin();
+        String username = login.getUsernameMQTT();
+        String password = login.getPasswordMQTT();
 
 
-        if (QiscusCore.getUserNameMQTT().isEmpty() || QiscusCore.getPasswordMQTT().isEmpty()) {
+        if (username.isEmpty() || password.isEmpty()) {
+            // a per-user answer is kept only while the user token is still this one
+            String requestToken = currentTokenOrEmpty();
             QiscusApi.getInstance().getMQTT()
                     .doOnSubscribe(() -> {
                         QiscusLogger.print("getMQTT started...");
@@ -452,18 +463,39 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
                     })
                     .subscribeOn(Schedulers.io())
                     .subscribe(qiscusMQTT -> {
-                        connectWithAuth(qiscusMQTT.getUsernameMQTT(), qiscusMQTT.getPasswordMQTT());
+                        if (!qiscusMQTT.getRealtimeId().isEmpty()
+                                && !QiscusCore.storePerUserMqttConfigLogin(qiscusMQTT, requestToken)) {
+                            // the user token changed while mqtt_config was asked: this login and
+                            // realtime_id are the old token's. Ask again unless a newer answer
+                            // already stored a login.
+                            QiscusLogger.print(TAG, "mqtt_config answered for an older user token");
+                            if (QiscusCore.hasSetupUser() && QiscusCore.getMqttLogin().getUsernameMQTT().isEmpty()) {
+                                connectMqtt();
+                            }
+                            return;
+                        }
+                        connectWithAuth(qiscusMQTT.getUsernameMQTT(), qiscusMQTT.getPasswordMQTT(),
+                                qiscusMQTT.getRealtimeId());
                     }, throwable -> {
                         QiscusErrorLogger.print(throwable);
                         QiscusLogger.print("getMQTT failed... using result /config ... " + throwable.getMessage());
-                        connectWithAuth(username, password);
+                        connectWithAuth(username, password, login.getRealtimeId());
                     });
         }else{
-            connectWithAuth(username, password);
+            connectWithAuth(username, password, login.getRealtimeId());
         }
     }
 
-    private void connectWithAuth(String username, String password) {
+    /** The user token, or "" when no user is set (a logout may land between the two reads). */
+    private static String currentTokenOrEmpty() {
+        try {
+            return QiscusCore.hasSetupUser() ? QiscusCore.getToken() : "";
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private void connectWithAuth(String username, String password, String realtimeId) {
         if (!currentMode().usesMqtt()) {
             return; // the app moved to "phoenix" while the MQTT credentials were fetched
         }
@@ -472,6 +504,9 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
             connecting = true;
             mqttStarted = true;
             qiscusAccount = QiscusCore.getQiscusAccount();
+            // the topic id goes with the login it came with (one mqtt_config answer)
+            connectionRealtimeId = realtimeId == null ? "" : realtimeId;
+            mqttLoginPerUser.set(!connectionRealtimeId.isEmpty());
             MqttConnectOptions mqttConnectOptions = new MqttConnectOptions();
             mqttConnectOptions.setPassword(password.toCharArray());
             mqttConnectOptions.setUserName(username);
@@ -667,6 +702,25 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         stopUserStatusUnlessPhoenixContinues();
     }
 
+    /**
+     * The id in the user topics: realtime_id from mqtt_config (modes "both" and "new"), else the
+     * user token (mode "old", and when mqtt_config could not be read).
+     */
+    private String currentUserTopicId() {
+        String realtimeId = connectionRealtimeId;
+        if (realtimeId != null && !realtimeId.isEmpty()) {
+            return realtimeId;
+        }
+        QiscusAccount account = qiscusAccount != null ? qiscusAccount : QiscusCore.getQiscusAccount();
+        return account == null ? "" : account.getToken();
+    }
+
+    /** The id of the user topics this client subscribed, else the current one. */
+    private String userTopicId() {
+        String id = subscribedUserTopicId;
+        return id != null ? id : currentUserTopicId();
+    }
+
     private void listenComment() {
         if (!QiscusCore.getEnableRealtime() || !QiscusCore.getStatusRealtimeEnableDisable()) {
             return;
@@ -678,8 +732,10 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         qiscusAccount = qiscusAccount2;
         QiscusLogger.print(TAG, "Listening comment... ");
         try {
-            mqttAndroidClient.subscribe(qiscusAccount.getToken() + "/c", 2);
-            mqttAndroidClient.subscribe(qiscusAccount.getToken() + "/update", 2);
+            String topicId = currentUserTopicId();
+            mqttAndroidClient.subscribe(topicId + "/c", 2);
+            mqttAndroidClient.subscribe(topicId + "/update", 2);
+            subscribedUserTopicId = topicId;
         } catch (MqttException e) {
             try {
                 eventReport("MQTT", "FAILED_LISTEN_COMMENT", e.toString());
@@ -712,7 +768,9 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         QiscusAccount qiscusAccount2 = QiscusCore.getQiscusAccount();
         qiscusAccount = qiscusAccount2;
         try {
-            mqttAndroidClient.subscribe(qiscusAccount.getToken() + "/n", 2);
+            String topicId = currentUserTopicId();
+            mqttAndroidClient.subscribe(topicId + "/n", 2);
+            subscribedUserTopicId = topicId;
         } catch (MqttException e) {
             try {
                 eventReport("MQTT", "FAILED_LISTEN_NOTIFICATION", e.toString());
@@ -744,9 +802,11 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         }
 
         try {
-            mqttAndroidClient.unsubscribe(qiscusAccount.getToken() + "/c");
-            mqttAndroidClient.unsubscribe(qiscusAccount.getToken() + "/update");
-            mqttAndroidClient.unsubscribe(qiscusAccount.getToken() + "/n");
+            String topicId = userTopicId();
+            subscribedUserTopicId = null;
+            mqttAndroidClient.unsubscribe(topicId + "/c");
+            mqttAndroidClient.unsubscribe(topicId + "/update");
+            mqttAndroidClient.unsubscribe(topicId + "/n");
         } catch (MqttException | NullPointerException | IllegalArgumentException e) {
             //Do nothing
         }
@@ -759,11 +819,50 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
             // bound to the old token (a no-op when the token did not change)
             startPhoenix();
         }
-        listenComment();
-        listenNotification();
+        if (currentMode().usesMqtt() && QiscusCore.getRealtimeIdMQTT().isEmpty()
+                && mqttLoginPerUser.compareAndSet(true, false)) {
+            // the user token changed and QiscusCore forgot its per-user MQTT login: the broker
+            // refuses the old login and realtime_id is new, so connect again with a new mqtt_config
+            reconnectMqttWithNewLogin();
+        } else {
+            listenComment();
+            listenNotification();
+        }
         if (QiscusCore.isOnForeground()) {
             QiscusResendCommentHelper.tryResendPendingComment();
         }
+    }
+
+    /**
+     * Closes the MQTT connection that logged in with the old token's per-user login and connects
+     * again: connectMqtt asks mqtt_config first, because the login is empty now.
+     */
+    private void reconnectMqttWithNewLogin() {
+        if (!QiscusCore.hasSetupUser() || !QiscusCore.getEnableRealtime()
+                || !QiscusCore.getStatusRealtimeEnableDisable()) {
+            return;
+        }
+        QiscusLogger.print(TAG, "New user token: connecting again with a new MQTT login...");
+        mqttLoginPerUser.set(false);
+        subscribedUserTopicId = null;
+        connectionRealtimeId = "";
+        if (currentMode() == RealtimeTransportMode.MQTT && !activeRooms.isEmpty()) {
+            resubscribeRoomsOnMqtt = true; // a new client id is a new session: the rooms too
+        }
+        try {
+            connecting = false;
+            // the old client would report connectionLost to this API and schedule a restart
+            mqttAndroidClient.setCallback(null);
+            mqttAndroidClient.disconnect();
+            mqttAndroidClient.close();
+        } catch (MqttException | NullPointerException | IllegalArgumentException e) {
+            //Do nothing
+        } catch (RuntimeException e) {
+            //Do nothing
+        }
+        clearTasks();
+        buildClient();
+        connectMqtt();
     }
 
     @Deprecated
@@ -1328,20 +1427,21 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
     }
 
     private void handleMessage(String topic, String message) {
-        if (topic.equals(qiscusAccount.getToken() + "/n")) {
+        String userTopicId = userTopicId();
+        if (topic.equals(userTopicId + "/n")) {
             try {
                 handleNotification(new JSONObject(message));
             } catch (JSONException e) {
                 QiscusLogger.print(e.getMessage());
             }
-        } else if (topic.equals(qiscusAccount.getToken() + "/c")
+        } else if (topic.equals(userTopicId + "/c")
                 || (topic.startsWith(QiscusCore.getAppId()) && topic.endsWith("/c"))) {
             QiscusComment qiscusComment = jsonToComment(message);
             if (qiscusComment == null) {
                 return;
             }
             handleReceivedComment(qiscusComment);
-        } else if (topic.equals(qiscusAccount.getToken() + "/update")
+        } else if (topic.equals(userTopicId + "/update")
                 || (topic.startsWith(QiscusCore.getAppId()) && topic.endsWith("/update"))) {
             QiscusComment qiscusComment = jsonToComment(message);
             if (qiscusComment == null) {
@@ -1541,6 +1641,17 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         if (ignoreMqttCallback()) {
             return;
         }
+        if (exception instanceof MqttException) {
+            int reason = ((MqttException) exception).getReasonCode();
+            if ((reason == MqttException.REASON_CODE_FAILED_AUTHENTICATION
+                    || reason == MqttException.REASON_CODE_NOT_AUTHORIZED)
+                    && QiscusCore.clearRefusedMqttLogin()) {
+                // the broker refused the login from mqtt_config (per-user token reset, or the
+                // shared account rotated / mode switched): the next connect asks mqtt_config again
+                mqttLoginPerUser.set(false);
+                QiscusLogger.print(TAG, "MQTT login refused: asking mqtt_config again on the next connect");
+            }
+        }
         if (reconnectCounter == 0) {
             getMqttBrokerUrlFromLB();
         }else if (reconnectCounter >= 3){
@@ -1580,6 +1691,9 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         switch (userEvent) {
             case LOGOUT:
                 activeRooms.clear();
+                subscribedUserTopicId = null;
+                mqttLoginPerUser.set(false);
+                connectionRealtimeId = "";
                 disconnect();
                 break;
         }
@@ -1855,10 +1969,11 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
     /** MQTT -> "both": Phoenix receives now. Channel room comments stay on MQTT (not on the gateway). */
     private void unsubscribeMqttReceiving() {
         try {
-            QiscusAccount account = QiscusCore.getQiscusAccount();
-            mqttAndroidClient.unsubscribe(account.getToken() + "/c");
-            mqttAndroidClient.unsubscribe(account.getToken() + "/update");
-            mqttAndroidClient.unsubscribe(account.getToken() + "/n");
+            String topicId = userTopicId();
+            subscribedUserTopicId = null;
+            mqttAndroidClient.unsubscribe(topicId + "/c");
+            mqttAndroidClient.unsubscribe(topicId + "/update");
+            mqttAndroidClient.unsubscribe(topicId + "/n");
             for (QiscusChatRoom room : activeRooms.values()) {
                 long roomId = room.getId();
                 mqttAndroidClient.unsubscribe("r/" + roomId + "/+/+/t");
@@ -1940,7 +2055,7 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         QiscusAndroidUtil.runOnUIThread(() -> {
             try {
                 qiscusAccount = QiscusCore.getQiscusAccount();
-                String resolved = userTopicSuffix != null ? qiscusAccount.getToken() + userTopicSuffix : topic;
+                String resolved = userTopicSuffix != null ? userTopicId() + userTopicSuffix : topic;
                 handleMessage(resolved, payload);
             } catch (Exception e) {
                 QiscusErrorLogger.print(e);
