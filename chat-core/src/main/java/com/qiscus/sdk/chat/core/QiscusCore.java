@@ -794,8 +794,10 @@ public class QiscusCore {
     }
 
     /**
-     * Accessor to set the user's MQTT topic id (realtime_id from mqtt_config)
+     * Sets the user's MQTT topic id (realtime_id). Only the SDK sets it, together with the
+     * mqtt_config login it came with.
      */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
     public static void setRealtimeIdMQTT(String realtimeIdMQTT) {
         appComponent.setRealtimeIdMQTT(realtimeIdMQTT);
     }
@@ -1722,7 +1724,9 @@ public class QiscusCore {
                 String oldToken = getToken();
                 String newToken = qiscusAccount.getToken();
                 setToken(newToken);
-                if (!oldToken.isEmpty() && newToken != null && !oldToken.equals(newToken)) {
+                // also from "" (login after logout): a late answer for the previous user's
+                // token may have stored that user's login while it was logging out
+                if (newToken != null && !newToken.equals(oldToken)) {
                     // a new user token (login, refresh): its MQTT login and realtime_id are new
                     // too. Cleared after setToken, so a mqtt_config answer for the old token that
                     // lands meanwhile is either refused (token changed) or cleared here.

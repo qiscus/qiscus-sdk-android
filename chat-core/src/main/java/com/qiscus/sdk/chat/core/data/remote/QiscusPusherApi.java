@@ -453,7 +453,7 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
 
         if (username.isEmpty() || password.isEmpty()) {
             // a per-user answer is kept only while the user token is still this one
-            String requestToken = QiscusCore.hasSetupUser() ? QiscusCore.getToken() : "";
+            String requestToken = currentTokenOrEmpty();
             QiscusApi.getInstance().getMQTT()
                     .doOnSubscribe(() -> {
                         QiscusLogger.print("getMQTT started...");
@@ -483,6 +483,15 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
                     });
         }else{
             connectWithAuth(username, password, login.getRealtimeId());
+        }
+    }
+
+    /** The user token, or "" when no user is set (a logout may land between the two reads). */
+    private static String currentTokenOrEmpty() {
+        try {
+            return QiscusCore.hasSetupUser() ? QiscusCore.getToken() : "";
+        } catch (RuntimeException e) {
+            return "";
         }
     }
 
@@ -616,8 +625,6 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         QiscusLogger.print("QiscusPusherApi", "Restart connection...");
         try {
             connecting = false;
-            // the old client would report connectionLost to this API and schedule a restart
-            mqttAndroidClient.setCallback(null);
             mqttAndroidClient.disconnect();
             mqttAndroidClient.close();
 
@@ -684,8 +691,6 @@ public enum QiscusPusherApi implements MqttCallbackExtended, IMqttActionListener
         }
         try {
             connecting = false;
-            // the old client would report connectionLost to this API and schedule a restart
-            mqttAndroidClient.setCallback(null);
             mqttAndroidClient.disconnect();
             mqttAndroidClient.close();
         } catch (MqttException | NullPointerException d) {
