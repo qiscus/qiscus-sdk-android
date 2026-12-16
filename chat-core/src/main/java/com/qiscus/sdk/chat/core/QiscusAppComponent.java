@@ -28,6 +28,7 @@ public class QiscusAppComponent {
     private volatile Boolean enableRealtime = true;
     private volatile String usernameMQTT = "";
     private volatile String passwordMQTT = "";
+    private volatile String realtimeIdMQTT = "";
     private volatile Boolean enableEventReport = true;
     private volatile Boolean isBuiltIn = false;
     private volatile Boolean syncServiceDisabled = false;
@@ -196,6 +197,14 @@ public class QiscusAppComponent {
 
     public synchronized void setPaswwordMQTT(String passwordMQTT) {
         this.passwordMQTT = passwordMQTT;
+    }
+
+    public String getRealtimeIdMQTT() {
+        return realtimeIdMQTT;
+    }
+
+    public synchronized void setRealtimeIdMQTT(String realtimeIdMQTT) {
+        this.realtimeIdMQTT = realtimeIdMQTT == null ? "" : realtimeIdMQTT;
     }
 
     public Boolean getSyncServiceDisabled() {

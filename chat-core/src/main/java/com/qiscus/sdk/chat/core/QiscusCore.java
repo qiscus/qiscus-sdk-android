@@ -780,6 +780,42 @@ public class QiscusCore {
     }
 
     /**
+     * The user's MQTT topic id from mqtt_config (realtime_id): the user topics are
+     * {@code <realtime_id>/c}, {@code /n} and {@code /update} instead of {@code <token>/...}.
+     * Empty when the server sends none (mode "old"): the user topics keep the token.
+     *
+     * @return Current realtime id, or empty
+     */
+    public static String getRealtimeIdMQTT() {
+        return appComponent.getRealtimeIdMQTT();
+    }
+
+    /**
+     * Accessor to set the user's MQTT topic id (realtime_id from mqtt_config)
+     */
+    public static void setRealtimeIdMQTT(String realtimeIdMQTT) {
+        appComponent.setRealtimeIdMQTT(realtimeIdMQTT);
+    }
+
+    /**
+     * Forgets an MQTT login that belongs to one user token (mqtt_config sent a realtime_id), so the
+     * next connect asks mqtt_config again: after the token changes the broker refuses the old login
+     * and realtime_id changes too. A login without realtime_id (mode "old": the app's shared
+     * account, or one the app set itself) is kept, as before.
+     *
+     * @return true when a per-user login was forgotten
+     */
+    public static boolean clearPerUserMqttLogin() {
+        if (appComponent == null || appComponent.getRealtimeIdMQTT().isEmpty()) {
+            return false;
+        }
+        appComponent.setUsernameMQTT("");
+        appComponent.setPaswwordMQTT("");
+        appComponent.setRealtimeIdMQTT("");
+        return true;
+    }
+
+    /**
      * Accessor to get current mqtt broker url
      *
      * @return Current mqtt broker url
@@ -1457,6 +1493,7 @@ public class QiscusCore {
     public static void clearData(){
         QiscusCore.setUserNameMQTT("");
         QiscusCore.setPasswordMQTT("");
+        QiscusCore.setRealtimeIdMQTT("");
         if (BuildVersionUtil.isOreoOrHigher()) {
             JobScheduler jobScheduler = (JobScheduler) appComponent.getApplication()
                     .getSystemService(Context.JOB_SCHEDULER_SERVICE);
@@ -1624,6 +1661,12 @@ public class QiscusCore {
         }
 
         private void saveAccountInfo(QiscusAccount qiscusAccount) {
+            String oldToken = getToken();
+            String newToken = qiscusAccount.getToken();
+            if (!oldToken.isEmpty() && newToken != null && !oldToken.equals(newToken)) {
+                // a new user token (login, refresh): its MQTT login and realtime_id are new too
+                clearPerUserMqttLogin();
+            }
             try {
                 JSONObject data = new JSONObject(qiscusAccount.toString().substring(13));
                 sharedPreferences.edit().putString("cached_account", data.toString()).apply();

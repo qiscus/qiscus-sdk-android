@@ -65,12 +65,28 @@ final class QiscusApiParser {
     }
 
     static QiscusMQTT parseMQTT(JsonElement jsonElement) {
+        QiscusMQTT mqtt = readMQTT(jsonElement);
+        if (jsonElement != null && jsonElement.getAsJsonObject().has("results")) {
+            QiscusCore.setUserNameMQTT(mqtt.getUsernameMQTT());
+            QiscusCore.setPasswordMQTT(mqtt.getPasswordMQTT());
+            QiscusCore.setRealtimeIdMQTT(mqtt.getRealtimeId());
+        }
+        return mqtt;
+    }
+
+    /**
+     * The MQTT login of mqtt_config, without storing it. Mode "old": the app's shared account and no
+     * realtime_id. Mode "both" / "new": a realtime_id for the user topics, and in "new" a login of the
+     * user's own (Halodoc MQTT per-user login).
+     */
+    static QiscusMQTT readMQTT(JsonElement jsonElement) {
         if (jsonElement != null && jsonElement.getAsJsonObject().has("results")) {
 
             JsonObject result = jsonElement.getAsJsonObject().get("results").getAsJsonObject();
 
             String username = "" ;
             String password = "" ;
+            String realtimeId = "";
 
             if (result.has("username")) {
                 username = result.get("username").getAsString();
@@ -80,11 +96,12 @@ final class QiscusApiParser {
                 password = result.get("password").getAsString();
             }
 
-            QiscusCore.setUserNameMQTT(username);
-            QiscusCore.setPasswordMQTT(password);
+            JsonElement id = result.get("realtime_id");
+            if (id != null && id.isJsonPrimitive()) {
+                realtimeId = id.getAsString().trim();
+            }
 
-            return new QiscusMQTT(username,
-                    password);
+            return new QiscusMQTT(username, password, realtimeId);
         }else{
             return new QiscusMQTT("",
                     "");

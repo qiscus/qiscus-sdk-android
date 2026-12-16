@@ -24,10 +24,20 @@ package com.qiscus.sdk.chat.core.data.model;
 public class QiscusMQTT {
     private String usernameMQTT;
     private String passwordMQTT;
+    private String realtimeId;
 
     public QiscusMQTT(String usernameMQTT, String passwordMQTT) {
+        this(usernameMQTT, passwordMQTT, "");
+    }
+
+    /**
+     * @param realtimeId the user's topic id from mqtt_config (realtime_id), or empty when the server
+     *                   sends none (mode "old"): the user topics then keep the token
+     */
+    public QiscusMQTT(String usernameMQTT, String passwordMQTT, String realtimeId) {
         this.usernameMQTT = usernameMQTT;
         this.passwordMQTT = passwordMQTT;
+        this.realtimeId = realtimeId == null ? "" : realtimeId;
     }
 
     public String getUsernameMQTT() {
@@ -46,11 +56,20 @@ public class QiscusMQTT {
         this.passwordMQTT = passwordMQTT;
     }
 
+    public String getRealtimeId() {
+        return realtimeId;
+    }
+
+    public void setRealtimeId(String realtimeId) {
+        this.realtimeId = realtimeId == null ? "" : realtimeId;
+    }
+
     @Override
     public String toString() {
         return "QiscusMQTT{" +
                 "usernameMQTT=" + usernameMQTT +
-                ", passwordMQTT='" + passwordMQTT + '\'' +
+                ", hasPassword=" + (passwordMQTT != null && !passwordMQTT.isEmpty()) +
+                ", realtimeId=" + realtimeId +
                 '}';
     }
 }
