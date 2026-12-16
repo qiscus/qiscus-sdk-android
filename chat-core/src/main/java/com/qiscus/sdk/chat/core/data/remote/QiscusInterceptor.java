@@ -263,7 +263,8 @@ public class QiscusInterceptor {
     private static final ThreadLocal<Boolean> redactNextBody = new ThreadLocal<>();
 
     static boolean isRealtimeTokenLine(String responseLine) {
-        return responseLine.contains("/realtime_token") || responseLine.contains("/realtime_room_token");
+        return responseLine.contains("/realtime_token") || responseLine.contains("/realtime_room_token")
+                || responseLine.contains("/mqtt_config"); // the MQTT login (username, password)
     }
 
     public static HttpLoggingInterceptor makeLoggingInterceptor(boolean isDebug) {
@@ -282,9 +283,9 @@ public class QiscusInterceptor {
                                 "📥 RESPONSE START\n" +
                                 message);
             } else if (message.startsWith("{") || message.startsWith("[")) {
-                // Body JSON; realtime socket/room tokens are never logged
+                // Body JSON; realtime socket/room tokens and the MQTT login are never logged
                 logLong("Qiscus API_BODY", Boolean.TRUE.equals(redactNextBody.get())
-                        ? "<realtime token response redacted>" : message);
+                        ? "<realtime credentials response redacted>" : message);
                 redactNextBody.remove();
             } else if (message.contains("END HTTP")) {
                 // End request/response

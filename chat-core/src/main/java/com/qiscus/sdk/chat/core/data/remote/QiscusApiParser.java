@@ -66,10 +66,11 @@ final class QiscusApiParser {
 
     static QiscusMQTT parseMQTT(JsonElement jsonElement) {
         QiscusMQTT mqtt = readMQTT(jsonElement);
-        if (jsonElement != null && jsonElement.getAsJsonObject().has("results")) {
-            QiscusCore.setUserNameMQTT(mqtt.getUsernameMQTT());
-            QiscusCore.setPasswordMQTT(mqtt.getPasswordMQTT());
-            QiscusCore.setRealtimeIdMQTT(mqtt.getRealtimeId());
+        if (jsonElement != null && jsonElement.getAsJsonObject().has("results")
+                && mqtt.getRealtimeId().isEmpty()) {
+            // a shared login (mode "old") is stored as before; a per-user login belongs to the
+            // token it was asked with, so QiscusPusherApi stores it only if that token is current
+            QiscusCore.storeSharedMqttConfigLogin(mqtt);
         }
         return mqtt;
     }

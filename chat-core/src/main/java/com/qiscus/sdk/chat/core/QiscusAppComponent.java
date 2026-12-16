@@ -6,6 +6,7 @@ import android.os.Handler;
 import com.qiscus.sdk.chat.core.data.local.QiscusDataBaseHelper;
 import com.qiscus.sdk.chat.core.data.local.QiscusDataStore;
 import com.qiscus.sdk.chat.core.data.local.QiscusDataManagement;
+import com.qiscus.sdk.chat.core.data.model.QiscusMQTT;
 import com.qiscus.sdk.chat.core.event.QiscusInitWithCustomServerEvent;
 import com.qiscus.sdk.chat.core.util.QiscusTextUtil;
 
@@ -29,6 +30,7 @@ public class QiscusAppComponent {
     private volatile String usernameMQTT = "";
     private volatile String passwordMQTT = "";
     private volatile String realtimeIdMQTT = "";
+    private boolean mqttLoginFromConfig;
     private volatile Boolean enableEventReport = true;
     private volatile Boolean isBuiltIn = false;
     private volatile Boolean syncServiceDisabled = false;
@@ -205,6 +207,44 @@ public class QiscusAppComponent {
 
     public synchronized void setRealtimeIdMQTT(String realtimeIdMQTT) {
         this.realtimeIdMQTT = realtimeIdMQTT == null ? "" : realtimeIdMQTT;
+    }
+
+    /** The MQTT login and realtime_id read together, so they always belong to each other. */
+    synchronized QiscusMQTT getMqttLogin() {
+        return new QiscusMQTT(usernameMQTT == null ? "" : usernameMQTT,
+                passwordMQTT == null ? "" : passwordMQTT, realtimeIdMQTT);
+    }
+
+    /** Stores a login read from mqtt_config (not one the app set itself). */
+    synchronized void setMqttConfigLogin(String username, String password, String realtimeId) {
+        this.usernameMQTT = username == null ? "" : username;
+        this.passwordMQTT = password == null ? "" : password;
+        this.realtimeIdMQTT = realtimeId == null ? "" : realtimeId;
+        this.mqttLoginFromConfig = true;
+    }
+
+    /** The app set its own MQTT login: it has no realtime_id and is never forgotten by the SDK. */
+    synchronized void setMqttLoginFromApp() {
+        this.realtimeIdMQTT = "";
+        this.mqttLoginFromConfig = false;
+    }
+
+    /**
+     * Forgets the login read from mqtt_config so the next connect asks again.
+     *
+     * @param perUserOnly true: only a per-user login (one with realtime_id, tied to one token)
+     * @return true when a login was forgotten
+     */
+    synchronized boolean clearMqttConfigLogin(boolean perUserOnly) {
+        boolean perUser = !realtimeIdMQTT.isEmpty();
+        if (perUserOnly ? !perUser : !(perUser || mqttLoginFromConfig)) {
+            return false;
+        }
+        this.usernameMQTT = "";
+        this.passwordMQTT = "";
+        this.realtimeIdMQTT = "";
+        this.mqttLoginFromConfig = false;
+        return true;
     }
 
     public Boolean getSyncServiceDisabled() {
