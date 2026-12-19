@@ -24,6 +24,21 @@ publishing {
                     println(it.moduleName)
                     dependency.appendNode('artifactId', it.moduleName)
                     dependency.appendNode('version', it.moduleVersion)
+
+                    // Carry the excludes declared in build.gradle into the POM, otherwise
+                    // consumers still resolve them (e.g. unlicensed material-colors).
+                    def resolved = it
+                    def declared = configurations.getByName("api").allDependencies.find { d ->
+                        d.group == resolved.moduleGroup && d.name == resolved.moduleName
+                    }
+                    if (declared instanceof ModuleDependency && !declared.excludeRules.isEmpty()) {
+                        def exclusions = dependency.appendNode('exclusions')
+                        declared.excludeRules.each { rule ->
+                            def exclusion = exclusions.appendNode('exclusion')
+                            exclusion.appendNode('groupId', rule.group ?: '*')
+                            exclusion.appendNode('artifactId', rule.module ?: '*')
+                        }
+                    }
                 }
             }
         }

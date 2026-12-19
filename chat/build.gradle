@@ -76,7 +76,11 @@ dependencies {
     api fileTree(dir: 'libs', include: ['*.jar'])
 
     api supportLibs
-    api placePickerLib
+    // com.github.mcginty:material-colors has no license; the place picker only needs
+    // 3 colors and 2 dimens from it, redefined in res/values/place_picker_resources.xml.
+    api(placePickerLib) {
+        exclude group: 'com.github.mcginty', module: 'material-colors'
+    }
     api placeLib
     api firebaseLibs
     api qiscusUtilLibs
